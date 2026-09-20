@@ -1,0 +1,88 @@
+import random
+import uuid
+
+from fraud.simulator import BASE_TS, CustomerProfile, _fraud_episode, _normal_tx
+
+
+def _payload(tx, label=0):
+    data = tx.model_dump()
+    data["_label"] = label
+    return data
+
+
+def test_trafico_normal_pocas_alertas(detector):
+    det, _ = detector
+    rng = random.Random(1)
+    profile = CustomerProfile(card_id="card-normal", avg_amount=30.0)
+    alerts = 0
+    ts = BASE_TS
+    for _ in range(60):
+        ts += rng.uniform(1800, 7200)  # compras espaciadas
+        outcome = det.process(_payload(_normal_tx(profile, ts, rng)))
+        alerts += int(outcome.is_alert)
+    assert alerts <= 6  # < 10% de falsos positivos en comportamiento normal
+
+
+def test_episodio_de_fraude_dispara_alerta(detector):
+    det, bus = detector
+    rng = random.Random(2)
+    profile = CustomerProfile(card_id="card-victima", avg_amount=25.0)
+    # historial normal previo
+    ts = BASE_TS
+    for _ in range(10):
+        ts += rng.uniform(3600, 10800)
+        det.process(_payload(_normal_tx(profile, ts, rng)))
+    # episodio fraudulento
+    episode = _fraud_episode(profile, ts + 3600, rng)
+    outcomes = [det.process(_payload(tx, 1)) for tx in episode]
+    assert any(o.is_alert for o in outcomes), "el episodio debe generar al menos una alerta"
+    alerted = [o for o in outcomes if o.is_alert]
+    assert all(o.score >= det.settings.alert_threshold for o in alerted)
+    assert bus.pending(det.settings.alerts_topic) == len(alerted)
+
+
+def test_alerta_persistida_con_razones(detector):
+    det, _ = detector
+    rng = random.Random(3)
+    profile = CustomerProfile(card_id="card-persist", avg_amount=20.0)
+    ts = BASE_TS
+    for _ in range(8):
+        ts += 7200
+        det.process(_payload(_normal_tx(profile, ts, rng)))
+    for tx in _fraud_episode(profile, ts + 3600, rng):
+        det.process(_payload(tx, 1))
+
+    from fraud.db import Alert
+
+    with det.session_factory() as session:
+        alerts = session.query(Alert).filter_by(card_id="card-persist").all()
+    assert alerts, "debe haber alertas persistidas"
+    assert alerts[0].score >= det.settings.alert_threshold
+    assert isinstance(alerts[0].reasons, list)
+
+
+def test_alerta_idempotente_por_tx(detector):
+    det, _ = detector
+    from fraud.db import Alert
+    from fraud.domain import Transaction
+
+    tx = Transaction(
+        tx_id=str(uuid.uuid4()), card_id="card-dup", amount=999.0, country="NG",
+        merchant_category="cripto", timestamp=BASE_TS + 3600,
+    )
+    det.process(_payload(tx))
+    det.process(_payload(tx))  # mismo tx_id dos veces
+    with det.session_factory() as session:
+        count = session.query(Alert).filter_by(tx_id=tx.tx_id).count()
+    assert count <= 1
+
+
+def test_mensaje_con_campos_extra_no_rompe(detector):
+    det, _ = detector
+    payload = {
+        "tx_id": str(uuid.uuid4()), "card_id": "card-x", "amount": 10.0,
+        "country": "ES", "merchant_category": "supermercado",
+        "timestamp": BASE_TS, "_label": 0,
+    }
+    outcome = det.process(payload)
+    assert 0.0 <= outcome.score <= 1.0

@@ -1,0 +1,126 @@
+# PRODUCCION (VPS netcup): misma imagen para api/detector/simulator, desde GHCR.
+# El simulador se activa solo bajo demanda (perfil "demo").
+services:
+  kafka:
+    image: bitnami/kafka:3.7
+    environment:
+      KAFKA_CFG_NODE_ID: 0
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka-data:/bitnami/kafka
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server kafka:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  trainer:
+    image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
+    command: python -m fraud.model
+    environment: &app_env
+      FRAUD_ENVIRONMENT: production
+      FRAUD_BUS_BACKEND: kafka
+      FRAUD_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      FRAUD_FEATURE_STORE_BACKEND: redis
+      FRAUD_REDIS_URL: redis://redis:6379/0
+      FRAUD_DATABASE_URL: postgresql+psycopg://fraud:${POSTGRES_PASSWORD:?definir}@postgres:5432/fraud
+      FRAUD_MODEL_DIR: /models
+      FRAUD_ALERT_THRESHOLD: ${FRAUD_ALERT_THRESHOLD:-0.80}
+    volumes:
+      - models:/models
+
+  detector:
+    image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
+    command: python -m fraud.detector
+    environment: *app_env
+    volumes:
+      - models:/models
+    depends_on:
+      kafka:
+        condition: service_healthy
+      trainer:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  simulator:
+    image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
+    profiles: ["demo"]
+    command: python -m fraud.simulator
+    environment: *app_env
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
+    ports:
+      - "127.0.0.1:8040:8000"
+    environment: *app_env
+    volumes:
+      - models:/models
+    depends_on:
+      trainer:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?definir}
+      POSTGRES_DB: fraud
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fraud"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.8
+    ports:
+      - "${VPN_BIND_IP:-0.0.0.0}:443:443"
+      - "${VPN_BIND_IP:-0.0.0.0}:80:80"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  models:
+  pgdata:
+  redis-data:
+  kafka-data:
+  caddy-data:

@@ -1,0 +1,188 @@
+"""Feature store online: agregados por tarjeta calculados al vuelo.
+
+El detector necesita, por cada transaccion, contexto historico de la tarjeta
+(velocidad de gasto, desviacion sobre su media, pais habitual...). Backends:
+  - InMemoryFeatureStore: dict en proceso (tests y desarrollo).
+  - RedisFeatureStore: estado compartido entre replicas del detector (produccion).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+from dataclasses import dataclass
+from typing import Protocol
+
+from fraud.domain import Transaction
+
+WINDOW_SECONDS = 3600
+MAX_RECENT = 100
+NEW_CARD_GAP = 86_400.0
+
+FEATURE_NAMES = [
+    "amount",
+    "hour",
+    "is_foreign",
+    "merchant_risk",
+    "n_tx_1h",
+    "sum_amount_1h",
+    "seconds_since_last",
+    "amount_ratio",
+]
+
+
+@dataclass(frozen=True)
+class OnlineFeatures:
+    n_tx_1h: int
+    sum_amount_1h: float
+    seconds_since_last: float
+    avg_amount_hist: float
+    is_foreign: bool
+
+
+class FeatureStore(Protocol):
+    def update_and_get(self, tx: Transaction) -> OnlineFeatures: ...
+
+
+class _CardState:
+    __slots__ = ("recent", "hist_count", "hist_sum", "home_country")
+
+    def __init__(self) -> None:
+        self.recent: list[tuple[float, float]] = []  # (ts, amount)
+        self.hist_count = 0
+        self.hist_sum = 0.0
+        self.home_country: str | None = None
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "recent": self.recent,
+                "hist_count": self.hist_count,
+                "hist_sum": self.hist_sum,
+                "home_country": self.home_country,
+            }
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> _CardState:
+        state = cls()
+        data = json.loads(raw)
+        state.recent = [tuple(pair) for pair in data["recent"]]
+        state.hist_count = data["hist_count"]
+        state.hist_sum = data["hist_sum"]
+        state.home_country = data["home_country"]
+        return state
+
+
+def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
+    window_start = tx.timestamp - WINDOW_SECONDS
+    recent_in_window = [(ts, amt) for ts, amt in state.recent if ts >= window_start]
+    last_ts = max((ts for ts, _ in state.recent), default=None)
+    seconds_since_last = (
+        min(max(tx.timestamp - last_ts, 0.0), NEW_CARD_GAP) if last_ts is not None else NEW_CARD_GAP
+    )
+    avg_hist = state.hist_sum / state.hist_count if state.hist_count else tx.amount
+    home = state.home_country or tx.country
+    features = OnlineFeatures(
+        n_tx_1h=len(recent_in_window),
+        sum_amount_1h=round(sum(amt for _, amt in recent_in_window), 2),
+        seconds_since_last=round(seconds_since_last, 1),
+        avg_amount_hist=round(avg_hist, 2),
+        is_foreign=tx.country != home,
+    )
+    # actualizar estado
+    state.recent = (recent_in_window + [(tx.timestamp, tx.amount)])[-MAX_RECENT:]
+    state.hist_count += 1
+    state.hist_sum += tx.amount
+    if state.home_country is None:
+        state.home_country = tx.country
+    return features
+
+
+class InMemoryFeatureStore:
+    def __init__(self) -> None:
+        self._states: dict[str, _CardState] = {}
+        self._lock = threading.Lock()
+
+    def update_and_get(self, tx: Transaction) -> OnlineFeatures:
+        with self._lock:
+            state = self._states.setdefault(tx.card_id, _CardState())
+            return _compute(state, tx)
+
+
+class RedisFeatureStore:
+    """Estado por tarjeta serializado en Redis (import perezoso)."""
+
+    def __init__(self, url: str, ttl_seconds: int = 7 * 86400) -> None:
+        import redis  # import perezoso
+
+        self._client = redis.Redis.from_url(url, decode_responses=True)
+        self._ttl = ttl_seconds
+
+    def update_and_get(self, tx: Transaction) -> OnlineFeatures:
+        from redis import WatchError
+
+        key = f"fraud:card:{tx.card_id}"
+        with self._client.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(key)
+                    raw = pipe.get(key)
+                    state = _CardState.from_json(raw) if raw else _CardState()
+                    features = _compute(state, tx)
+                    pipe.multi()
+                    pipe.set(key, state.to_json(), ex=self._ttl)
+                    pipe.execute()
+                    return features
+                except WatchError:
+                    # Reload state after another worker updated this card.
+                    continue
+
+
+def build_feature_store(settings) -> FeatureStore:
+    if settings.feature_store_backend == "memory":
+        return InMemoryFeatureStore()
+    if settings.feature_store_backend == "redis":
+        return RedisFeatureStore(settings.redis_url)
+    raise ValueError(f"Backend de feature store desconocido: {settings.feature_store_backend}")
+
+
+def build_vector(tx: Transaction, online: OnlineFeatures) -> list[float]:
+    """Vector de features en el ORDEN CANONICO de FEATURE_NAMES (train == serve)."""
+    hour = (tx.timestamp % 86_400) / 3600.0
+    amount_ratio = tx.amount / max(online.avg_amount_hist, 1.0)
+    return [
+        float(tx.amount),
+        float(hour),
+        1.0 if online.is_foreign else 0.0,
+        float(tx.merchant_risk),
+        float(online.n_tx_1h),
+        float(online.sum_amount_1h),
+        float(online.seconds_since_last),
+        float(min(amount_ratio, 50.0)),
+    ]
+
+
+def reasons(tx: Transaction, online: OnlineFeatures) -> list[str]:
+    """Explicacion heuristica de la alerta (para el analista de fraude)."""
+    hour = (tx.timestamp % 86_400) / 3600.0
+    amount_ratio = tx.amount / max(online.avg_amount_hist, 1.0)
+    flags: list[str] = []
+    if amount_ratio >= 4:
+        flags.append(f"importe_anomalo(x{amount_ratio:.1f} sobre su media)")
+    if online.n_tx_1h >= 5:
+        flags.append(f"rafaga_transacciones({online.n_tx_1h} en 1h)")
+    if online.seconds_since_last <= 30:
+        flags.append("velocidad_extrema(<30s desde la anterior)")
+    if online.is_foreign:
+        flags.append(f"pais_inusual({tx.country})")
+    if tx.merchant_risk >= 0.7:
+        flags.append(f"comercio_alto_riesgo({tx.merchant_category})")
+    if hour < 6:
+        flags.append("horario_nocturno")
+    return flags
+
+
+def _unused_math_guard() -> float:  # pragma: no cover
+    return math.pi

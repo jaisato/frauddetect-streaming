@@ -1,0 +1,13 @@
+{
+    auto_https disable_redirects
+}
+
+:443 {
+    tls internal
+    encode gzip
+    reverse_proxy api:8000
+}
+
+:80 {
+    redir https://{host}{uri} permanent
+}

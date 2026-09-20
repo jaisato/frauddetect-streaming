@@ -1,0 +1,71 @@
+from fraud.simulator import BASE_TS
+
+NORMAL_TX = {
+    "tx_id": "11111111-1111-1111-1111-111111111111",
+    "card_id": "card-api-1",
+    "amount": 25.0,
+    "country": "ES",
+    "merchant_category": "supermercado",
+    "timestamp": BASE_TS + 12 * 3600,
+}
+
+FRAUD_TX = {
+    "tx_id": "22222222-2222-2222-2222-222222222222",
+    "card_id": "card-api-1",
+    "amount": 1500.0,
+    "country": "NG",
+    "merchant_category": "cripto",
+    "timestamp": BASE_TS + 3 * 3600,
+}
+
+
+def test_health_y_model_info(client):
+    assert client.get("/health").status_code == 200
+    info = client.get("/model/info").json()
+    assert info["metrics"]["roc_auc"] > 0.9
+    assert len(info["feature_names"]) == 8
+
+
+def test_score_normal_vs_fraude(client):
+    normal = client.post("/score", json=NORMAL_TX).json()
+    fraud = client.post("/score", json=FRAUD_TX).json()
+    assert 0 <= normal["score"] <= 1
+    assert fraud["score"] > normal["score"]
+    assert fraud["is_alert"] is True
+    assert fraud["reasons"]
+
+
+def test_alertas_persistidas_y_consultables(client):
+    client.post("/score", json=FRAUD_TX)
+    resp = client.get("/alerts")
+    assert resp.status_code == 200
+    alerts = resp.json()["alerts"]
+    assert any(a["tx_id"] == FRAUD_TX["tx_id"] for a in alerts)
+
+    alert = alerts[0]
+    detail = client.get(f"/alerts/{alert['id']}").json()
+    assert detail["card_id"] == alert["card_id"]
+
+
+def test_filtros_de_alertas(client):
+    client.post("/score", json=FRAUD_TX)
+    resp = client.get("/alerts", params={"card_id": "card-api-1", "min_score": 0.8})
+    assert all(a["score"] >= 0.8 for a in resp.json()["alerts"])
+    resp = client.get("/alerts", params={"card_id": "no-existe"})
+    assert resp.json()["alerts"] == []
+
+
+def test_alerta_inexistente_404(client):
+    assert client.get("/alerts/00000000-0000-0000-0000-000000000000").status_code == 404
+
+
+def test_stats(client):
+    client.post("/score", json=FRAUD_TX)
+    stats = client.get("/stats").json()
+    assert stats["total_alerts"] >= 1
+    assert stats["top_cards"]
+
+
+def test_validacion_de_transaccion(client):
+    invalida = dict(NORMAL_TX, amount=-5)
+    assert client.post("/score", json=invalida).status_code == 422

@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+data/local/
+mlruns/
+models/*.bin
+models/*.onnx
+.last_tag
+
+# Windows alternate data streams left by file copies
+*:Zone.Identifier
