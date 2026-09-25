@@ -109,8 +109,8 @@ services:
   caddy:
     image: caddy:2.8
     ports:
-      - "${VPN_BIND_IP:-0.0.0.0}:443:443"
-      - "${VPN_BIND_IP:-0.0.0.0}:80:80"
+      - "${VPN_BIND_IP:?definir con la IP de la interfaz WireGuard}:443:443"
+      - "${VPN_BIND_IP:?definir con la IP de la interfaz WireGuard}:80:80"
     volumes:
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

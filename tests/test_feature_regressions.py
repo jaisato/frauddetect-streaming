@@ -2,6 +2,7 @@ import json
 from unittest.mock import MagicMock
 
 from redis import WatchError
+
 from fraud.domain import Transaction
 from fraud.features import InMemoryFeatureStore, RedisFeatureStore
 
