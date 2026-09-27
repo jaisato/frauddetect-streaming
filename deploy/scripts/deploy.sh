@@ -33,9 +33,13 @@ ONESHOT_SERVICES="${ONESHOT_SERVICES:-trainer}"
 # despliegue antes de que la API responda aunque algun servicio no tenga healthcheck.
 # (Antes bastaba con que UN contenedor cualquiera estuviera "Up", p. ej. caddy.)
 wait_healthy() {
-  local deadline=$((SECONDS + ${HEALTH_TIMEOUT:-150})) ids states verdict baseline=""
+  local deadline=$((SECONDS + ${HEALTH_TIMEOUT:-150})) services ids states verdict baseline=""
+  # Solo los servicios activos en este despliegue: `ps -a` sin filtrar incluye
+  # contenedores parados de perfiles inactivos (p. ej. el simulador "demo").
+  services="$($COMPOSE config --services)" || return 1
   while [ "$SECONDS" -lt "$deadline" ]; do
-    ids="$($COMPOSE ps -aq)"
+    # shellcheck disable=SC2086
+    ids="$($COMPOSE ps -aq $services)"
     [ -n "$ids" ] || return 1
     # Campos: id servicio estado exit_code reinicios salud
     # shellcheck disable=SC2086
