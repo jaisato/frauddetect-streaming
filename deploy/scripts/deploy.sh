@@ -25,23 +25,31 @@ HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8040/health}"
 ONESHOT_SERVICES="${ONESHOT_SERVICES:-trainer}"
 
 # Espera a que todos los contenedores del proyecto esten sanos. Falla si alguno se
-# reinicia, termina (salvo un one-shot de ONESHOT_SERVICES con exit 0) o queda
-# "unhealthy"; la salud solo se evalua en contenedores en ejecucion.
+# reinicia (estado "restarting" o RestartCount mayor que al empezar la espera),
+# termina (salvo un one-shot de ONESHOT_SERVICES con exit 0; mientras corre, se
+# espera) o queda "unhealthy"; la salud solo se evalua en contenedores en ejecucion.
 # Los servicios sin HTTP (workers) desactivan el HEALTHCHECK heredado de la imagen en
 # docker-compose.prod.yml. Ademas se sondea HEALTH_URL, para no dar por bueno el
 # despliegue antes de que la API responda aunque algun servicio no tenga healthcheck.
 # (Antes bastaba con que UN contenedor cualquiera estuviera "Up", p. ej. caddy.)
 wait_healthy() {
-  local deadline=$((SECONDS + ${HEALTH_TIMEOUT:-150})) ids states verdict
+  local deadline=$((SECONDS + ${HEALTH_TIMEOUT:-150})) ids states verdict baseline=""
   while [ "$SECONDS" -lt "$deadline" ]; do
     ids="$($COMPOSE ps -aq)"
     [ -n "$ids" ] || return 1
+    # Campos: id servicio estado exit_code reinicios salud
     # shellcheck disable=SC2086
-    states="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' $ids)" || return 1
-    verdict="$(echo "$states" | awk -v oneshot=" $ONESHOT_SERVICES " '
-      $2 == "created" || ($2 == "running" && $4 == "starting") { pending = 1; next }
-      $2 == "running" && $4 != "unhealthy" { next }
-      $2 == "exited" && $3 == 0 && index(oneshot, " " $1 " ") { next }
+    states="$(docker inspect -f '{{.Id}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{.State.ExitCode}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' $ids)" || return 1
+    # Los contenedores que no se recrean conservan su RestartCount historico: se
+    # compara con el de la primera consulta, no con cero.
+    [ -n "$baseline" ] || baseline="$(echo "$states" | awk '{ print $1, $5 }')"
+    verdict="$(echo "$states" | awk -v oneshot=" $ONESHOT_SERVICES " -v baseline="$baseline" '
+      BEGIN { n = split(baseline, rows, "\n"); for (i = 1; i <= n; i++) { split(rows[i], f, " "); base[f[1]] = f[2] } }
+      $5 + 0 > ($1 in base ? base[$1] + 0 : 0) { failed = 1; exit }
+      $3 == "created" || ($3 == "running" && $6 == "starting") { pending = 1; next }
+      $3 == "running" && index(oneshot, " " $2 " ") { pending = 1; next }
+      $3 == "running" && $6 != "unhealthy" { next }
+      $3 == "exited" && $4 == 0 && index(oneshot, " " $2 " ") { next }
       { failed = 1; exit }
       END { if (failed) print "fail"; else if (pending) print "wait" }')"
     case "$verdict" in
