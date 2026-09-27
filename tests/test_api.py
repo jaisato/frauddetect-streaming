@@ -71,6 +71,15 @@ def test_validacion_de_transaccion(client):
     assert client.post("/score", json=invalida).status_code == 422
 
 
+def test_sqlite_crea_el_directorio_de_la_base_de_datos(tmp_path):
+    from fraud.db import build_session_factory
+
+    db_path = tmp_path / "no" / "existe" / "fraud.db"
+    with build_session_factory(f"sqlite:///{db_path}")() as session:
+        assert session.bind is not None
+    assert db_path.exists()
+
+
 def test_score_rechaza_campos_fuera_de_limites(client):
     import pytest
 
