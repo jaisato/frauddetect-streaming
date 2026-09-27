@@ -69,3 +69,19 @@ def test_stats(client):
 def test_validacion_de_transaccion(client):
     invalida = dict(NORMAL_TX, amount=-5)
     assert client.post("/score", json=invalida).status_code == 422
+
+
+def test_score_rechaza_campos_fuera_de_limites(client):
+    import pytest
+
+    casos = [
+        dict(NORMAL_TX, card_id="c" * 41),
+        dict(NORMAL_TX, tx_id="t" * 37),
+        dict(NORMAL_TX, merchant_category="m" * 41),
+        dict(NORMAL_TX, amount="Infinity"),
+        dict(NORMAL_TX, timestamp="NaN"),
+    ]
+    for caso in casos:
+        resp = client.post("/score", json=caso)
+        if resp.status_code != 422:
+            pytest.fail(f"{caso} -> {resp.status_code}")
