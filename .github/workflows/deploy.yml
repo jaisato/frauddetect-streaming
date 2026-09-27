@@ -61,29 +61,45 @@ jobs:
     concurrency: deploy-production
     steps:
       - name: Levantar tunel WireGuard hacia la red privada de netcup
+        env:
+          WG_CONFIG: ${{ secrets.WG_CONFIG }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
         run: |
           sudo apt-get update -y && sudo apt-get install -y wireguard-tools
           umask 077
-          echo "${{ secrets.WG_CONFIG }}" | sudo tee /etc/wireguard/wg0.conf > /dev/null
+          printf '%s\n' "$WG_CONFIG" | sudo tee /etc/wireguard/wg0.conf > /dev/null
           sudo wg-quick up wg0
-          ping -c 2 ${{ secrets.DEPLOY_HOST }} || true
+          ping -c 2 "$DEPLOY_HOST" || true
 
       - name: Preparar clave SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
         run: |
           umask 077
           mkdir -p ~/.ssh
-          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
-          ssh-keyscan -H ${{ secrets.DEPLOY_HOST }} >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
       - name: Desplegar en el VPS (docker compose pull + up)
+        env:
+          # Via env y no interpolado en el script: el input del workflow_dispatch es texto
+          # libre y acabaria ejecutandose en el runner y en el shell remoto del VPS.
+          VERSION: ${{ github.event.inputs.tag || needs.build-push.outputs.version }}
+          DEPLOY_TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
         run: |
-          VERSION="${{ github.event.inputs.tag || needs.build-push.outputs.version }}"
-          ssh -i ~/.ssh/id_ed25519 ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
+          if ! [[ "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Tag de imagen no valido: $VERSION" >&2
+            exit 1
+          fi
+          ssh -i ~/.ssh/id_ed25519 "$DEPLOY_TARGET" \
             "cd /opt/frauddetect-streaming && TAG=$VERSION ./deploy/scripts/deploy.sh"
 
       - name: Smoke test post-despliegue
+        env:
+          DEPLOY_TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
         run: |
-          ssh -i ~/.ssh/id_ed25519 ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }} \
+          ssh -i ~/.ssh/id_ed25519 "$DEPLOY_TARGET" \
             "curl -fsS --max-time 10 http://localhost:8040/health > /dev/null" \
             && echo 'Despliegue verificado'
 
