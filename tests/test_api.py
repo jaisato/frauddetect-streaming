@@ -94,3 +94,21 @@ def test_score_rechaza_campos_fuera_de_limites(client):
         resp = client.post("/score", json=caso)
         if resp.status_code != 422:
             pytest.fail(f"{caso} -> {resp.status_code}")
+
+
+def test_sqlite_en_memoria_se_comparte_entre_hilos():
+    """Los endpoints sync corren en el threadpool: deben ver las tablas creadas."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import inspect
+
+    from fraud.db import build_session_factory
+
+    factory = build_session_factory("sqlite:///:memory:")
+
+    def tablas():
+        with factory() as session:
+            return inspect(session.connection()).get_table_names()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(tablas).result() == tablas() != []
