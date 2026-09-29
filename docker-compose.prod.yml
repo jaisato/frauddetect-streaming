@@ -26,6 +26,9 @@ services:
   trainer:
     image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
     command: python -m fraud.model
+    # Sin servidor HTTP: desactiva el HEALTHCHECK de la imagen (sondea :8000/health).
+    healthcheck:
+      disable: true
     environment: &app_env
       FRAUD_ENVIRONMENT: production
       FRAUD_BUS_BACKEND: kafka
@@ -41,6 +44,9 @@ services:
   detector:
     image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
     command: python -m fraud.detector
+    # Sin servidor HTTP: desactiva el HEALTHCHECK de la imagen (sondea :8000/health).
+    healthcheck:
+      disable: true
     environment: *app_env
     volumes:
       - models:/models
@@ -62,6 +68,9 @@ services:
     image: ghcr.io/${GITHUB_OWNER:?definir}/frauddetect-streaming:${TAG:-latest}
     profiles: ["demo"]
     command: python -m fraud.simulator
+    # Sin servidor HTTP: desactiva el HEALTHCHECK de la imagen (sondea :8000/health).
+    healthcheck:
+      disable: true
     environment: *app_env
     depends_on:
       kafka:

@@ -86,3 +86,38 @@ def test_mensaje_con_campos_extra_no_rompe(detector):
     }
     outcome = det.process(payload)
     assert 0.0 <= outcome.score <= 1.0
+
+
+def test_alerta_duplicada_concurrente_no_rompe(detector):
+    """Si otro proceso inserta el mismo tx_id tras la comprobacion, no debe fallar."""
+    det, _ = detector
+    from fraud.db import Alert
+    from fraud.domain import Transaction
+
+    tx = Transaction(
+        tx_id=str(uuid.uuid4()), card_id="card-race", amount=999.0, country="NG",
+        merchant_category="cripto", timestamp=BASE_TS + 3600,
+    )
+    with det.session_factory() as session:
+        session.add(Alert(card_id=tx.card_id, tx_id=tx.tx_id, amount=tx.amount,
+                          country=tx.country, merchant_category=tx.merchant_category,
+                          score=0.99, reasons=[]))
+        session.commit()
+
+    original = det.session_factory
+
+    class _SinComprobacion:
+        """Simula la carrera: la consulta previa no ve la fila ya insertada."""
+
+        def __call__(self):
+            session = original()
+            session.query = lambda *a, **k: type(
+                "Q", (), {"filter_by": lambda self, **kw: self, "first": lambda self: None}
+            )()
+            return session
+
+    det.session_factory = _SinComprobacion()
+    det._persist_alert(tx, 0.95, ["x"])
+    det.session_factory = original
+    with original() as session:
+        assert session.query(Alert).filter_by(tx_id=tx.tx_id).count() == 1

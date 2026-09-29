@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+from sqlalchemy.exc import IntegrityError
+
 from fraud.bus import MessageBus
 from fraud.config import Settings
 from fraud.db import Alert
@@ -79,7 +81,12 @@ class FraudDetector:
                     reasons=why,
                 )
             )
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError:
+                # Otro proceso (API /score o detector) inserto el mismo tx_id entre la
+                # consulta y el commit: la alerta ya existe, no es un error.
+                session.rollback()
 
     def run_forever(self) -> None:
         logger.info("Detector arrancado (umbral=%.2f)", self.settings.alert_threshold)

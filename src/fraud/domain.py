@@ -18,13 +18,16 @@ MERCHANT_RISK = {
 
 
 class Transaction(BaseModel):
-    tx_id: str
-    card_id: str
-    amount: float = Field(..., gt=0)
+    # Longitudes alineadas con las columnas de `alerts` (PostgreSQL rechaza valores mas
+    # largos) y numeros finitos: NaN/inf envenenarian el estado de la tarjeta en el
+    # feature store y el vector del modelo.
+    tx_id: str = Field(..., min_length=1, max_length=36)
+    card_id: str = Field(..., min_length=1, max_length=40)
+    amount: float = Field(..., gt=0, allow_inf_nan=False)
     currency: str = "EUR"
     country: str = Field(..., min_length=2, max_length=2)
-    merchant_category: str
-    timestamp: float  # epoch seconds
+    merchant_category: str = Field(..., max_length=40)
+    timestamp: float = Field(..., allow_inf_nan=False)  # epoch seconds
 
     @property
     def merchant_risk(self) -> float:
