@@ -77,6 +77,22 @@ def test_alerta_idempotente_por_tx(detector):
     assert count <= 1
 
 
+def test_transaccion_repetida_no_republica_la_alerta(detector):
+    det, bus = detector
+    from fraud.domain import Transaction
+
+    det.settings.alert_threshold = 0.0  # toda transaccion es alerta
+    tx = Transaction(
+        tx_id=str(uuid.uuid4()), card_id="card-redelivery", amount=999.0, country="NG",
+        merchant_category="cripto", timestamp=BASE_TS + 3600,
+    )
+    primera = det.process(_payload(tx))
+    segunda = det.process(_payload(tx))  # reentrega de Kafka
+
+    assert primera.is_alert and segunda.is_alert
+    assert bus.pending(det.settings.alerts_topic) == 1
+
+
 def test_mensaje_con_campos_extra_no_rompe(detector):
     det, _ = detector
     payload = {
@@ -117,7 +133,7 @@ def test_alerta_duplicada_concurrente_no_rompe(detector):
             return session
 
     det.session_factory = _SinComprobacion()
-    det._persist_alert(tx, 0.95, ["x"])
+    assert det._persist_alert(tx, 0.95, ["x"]) is False
     det.session_factory = original
     with original() as session:
         assert session.query(Alert).filter_by(tx_id=tx.tx_id).count() == 1
