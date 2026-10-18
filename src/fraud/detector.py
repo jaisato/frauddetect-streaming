@@ -55,21 +55,26 @@ class FraudDetector:
 
         if is_alert:
             why = reasons(tx, online)
-            self._persist_alert(tx, score, why)
-            self.bus.publish(
-                self.settings.alerts_topic,
-                {"tx_id": tx.tx_id, "card_id": tx.card_id, "score": round(score, 4),
-                 "reasons": why},
-            )
-            logger.warning("ALERTA fraude %.3f tarjeta=%s razones=%s", score, tx.card_id, why)
+            # Kafka entrega al menos una vez: una transaccion repetida no vuelve a
+            # publicar en fraud-alerts una alerta que ya se persistio y publico.
+            if self._persist_alert(tx, score, why):
+                self.bus.publish(
+                    self.settings.alerts_topic,
+                    {"tx_id": tx.tx_id, "card_id": tx.card_id, "score": round(score, 4),
+                     "reasons": why},
+                )
+                logger.warning(
+                    "ALERTA fraude %.3f tarjeta=%s razones=%s", score, tx.card_id, why
+                )
             return ScoringOutcome(tx.tx_id, round(score, 4), True, why)
         return ScoringOutcome(tx.tx_id, round(score, 4), False, [])
 
-    def _persist_alert(self, tx: Transaction, score: float, why: list[str]) -> None:
+    def _persist_alert(self, tx: Transaction, score: float, why: list[str]) -> bool:
+        """Guarda la alerta; False si ya existia una para el mismo ``tx_id``."""
         with self.session_factory() as session:
             exists = session.query(Alert).filter_by(tx_id=tx.tx_id).first()
             if exists:
-                return
+                return False
             session.add(
                 Alert(
                     card_id=tx.card_id,
@@ -87,6 +92,8 @@ class FraudDetector:
                 # Otro proceso (API /score o detector) inserto el mismo tx_id entre la
                 # consulta y el commit: la alerta ya existe, no es un error.
                 session.rollback()
+                return False
+        return True
 
     def run_forever(self) -> None:
         logger.info("Detector arrancado (umbral=%.2f)", self.settings.alert_threshold)
