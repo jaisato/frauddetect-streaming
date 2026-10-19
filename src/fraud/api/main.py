@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 
 from fraud import __version__
@@ -16,6 +20,17 @@ from fraud.domain import Transaction
 from fraud.features import build_feature_store
 from fraud.logging_conf import configure_logging
 from fraud.model import ensure_model, load
+
+
+def _finite(value):
+    """Sustituye inf/-inf/NaN por texto, recursivamente, para poder codificar."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_finite(v) for v in value]
+    return value
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -45,6 +60,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=__version__,
         lifespan=lifespan,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_handler(request: Request, exc: RequestValidationError):
+        """422 que se puede serializar aunque la entrada rechazada no lo sea.
+
+        El manejador por defecto devuelve el valor ofensivo dentro de `input`.
+        Cuando lo que se rechaza es precisamente un float no finito (`1e400` se
+        descodifica como inf), json.dumps aborta con "Out of range float values
+        are not JSON compliant" y el cliente recibe un error del servidor en vez
+        del 422 que le corresponde. Aqui esos valores se sustituyen por su
+        representacion textual antes de codificar.
+        """
+        detail = _finite(jsonable_encoder(exc.errors()))
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.get("/health", tags=["sistema"])
     def health(request: Request):

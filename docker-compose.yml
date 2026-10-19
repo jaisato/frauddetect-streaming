@@ -60,7 +60,7 @@ services:
   api:
     build: .
     ports:
-      - "8040:8000"
+      - "127.0.0.1:8040:8000"
     environment: *app_env
     volumes:
       - models:/models

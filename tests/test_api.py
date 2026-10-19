@@ -112,3 +112,32 @@ def test_sqlite_en_memoria_se_comparte_entre_hilos():
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         assert pool.submit(tablas).result() == tablas() != []
+
+
+def test_score_rechaza_card_id_desbordado(client):
+    """El ancho de `card_id` replica la columna: 40 caracteres, no 10 KB."""
+    resp = client.post(
+        "/score",
+        json={
+            "tx_id": "t-1",
+            "card_id": "c" * 5000,
+            "amount": 10.0,
+            "country": "ES",
+            "merchant_category": "moda",
+            "timestamp": 1_700_000_000.0,
+        },
+    )
+    assert resp.status_code == 422
+
+
+def test_score_rechaza_importe_infinito(client):
+    """JSON no tiene literal de infinito, pero 1e400 se descodifica como inf."""
+    # Se envia el cuerpo en crudo: `1e400` es JSON valido como texto, y es
+    # json.loads quien lo convierte en inf. El propio cliente de pruebas se
+    # niega a serializar float("inf"), asi que no serviria pasarlo por `json=`.
+    body = (
+        '{"tx_id": "t-2", "card_id": "c-1", "amount": 1e400, "country": "ES", '
+        '"merchant_category": "moda", "timestamp": 1700000000.0}'
+    )
+    resp = client.post("/score", content=body, headers={"Content-Type": "application/json"})
+    assert resp.status_code == 422
