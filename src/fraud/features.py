@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Protocol
 
 from fraud.domain import Transaction
@@ -19,6 +19,9 @@ from fraud.domain import Transaction
 WINDOW_SECONDS = 3600
 MAX_RECENT = 100
 NEW_CARD_GAP = 86_400.0
+# Transacciones ya vistas por tarjeta (tx_id -> features calculadas). Kafka entrega al
+# menos una vez: una transaccion reentregada no debe volver a contar en el estado.
+MAX_SEEN = 50
 
 FEATURE_NAMES = [
     "amount",
@@ -46,13 +49,14 @@ class FeatureStore(Protocol):
 
 
 class _CardState:
-    __slots__ = ("recent", "hist_count", "hist_sum", "home_country")
+    __slots__ = ("recent", "hist_count", "hist_sum", "home_country", "seen")
 
     def __init__(self) -> None:
         self.recent: list[tuple[float, float]] = []  # (ts, amount)
         self.hist_count = 0
         self.hist_sum = 0.0
         self.home_country: str | None = None
+        self.seen: dict[str, dict] = {}  # tx_id -> OnlineFeatures (orden de insercion)
 
     def to_json(self) -> str:
         return json.dumps(
@@ -61,6 +65,7 @@ class _CardState:
                 "hist_count": self.hist_count,
                 "hist_sum": self.hist_sum,
                 "home_country": self.home_country,
+                "seen": self.seen,
             }
         )
 
@@ -72,10 +77,17 @@ class _CardState:
         state.hist_count = data["hist_count"]
         state.hist_sum = data["hist_sum"]
         state.home_country = data["home_country"]
+        state.seen = data.get("seen", {})  # estados guardados antes de existir el campo
         return state
 
 
 def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
+    replay = state.seen.get(tx.tx_id)
+    if replay is not None:
+        # Reentrega (Kafka) o reintento de /score: mismas features que la primera vez y
+        # sin tocar el estado; si no, la copia contaria como rafaga (n_tx_1h + 1,
+        # 0 s desde la anterior) y podria generar una alerta falsa.
+        return OnlineFeatures(**replay)
     window_start = tx.timestamp - WINDOW_SECONDS
     recent_in_window = [(ts, amt) for ts, amt in state.recent if ts >= window_start]
     last_ts = max((ts for ts, _ in state.recent), default=None)
@@ -97,6 +109,9 @@ def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
     state.hist_sum += tx.amount
     if state.home_country is None:
         state.home_country = tx.country
+    state.seen[tx.tx_id] = asdict(features)
+    while len(state.seen) > MAX_SEEN:
+        del state.seen[next(iter(state.seen))]
     return features
 
 
