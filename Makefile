@@ -26,10 +26,10 @@ logs:
 	docker compose logs -f --tail 100 detector
 
 alerts:             ## Ultimas alertas detectadas
-	curl -s "http://localhost:8040/alerts?limit=10" | python -m json.tool
+	curl -s -H "X-API-Key: $$FRAUD_API_KEY" "http://localhost:8040/alerts?limit=10" | python -m json.tool
 
 demo:               ## Puntua una transaccion sospechosa contra la API
-	curl -s -X POST http://localhost:8040/score -H 'Content-Type: application/json' -d '{ \
+	curl -s -X POST http://localhost:8040/score -H "X-API-Key: $$FRAUD_API_KEY" -H 'Content-Type: application/json' -d '{ \
 	  "tx_id": "99999999-9999-9999-9999-999999999999", "card_id": "card-demo", \
 	  "amount": 1800, "country": "NG", "merchant_category": "cripto", \
 	  "timestamp": 1760010800 }' | python -m json.tool

@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     app_name: str = "frauddetect-streaming"
     environment: str = "dev"
     log_level: str = "INFO"
+    # API key (cabecera X-API-Key) para todo salvo /health; obligatoria en produccion
+    api_key: str | None = None
 
     # Bus de mensajes: "memory" (tests) | "kafka"
     bus_backend: str = "memory"
