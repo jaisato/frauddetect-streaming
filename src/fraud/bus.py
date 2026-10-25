@@ -46,6 +46,10 @@ class KafkaBus:
             "group.id": group_id,
             "auto.offset.reset": "earliest",
             "enable.auto.commit": True,
+            # El offset solo se guarda (y el auto-commit solo lo confirma) cuando el
+            # mensaje ya se proceso: con el guardado automatico, un fallo entre poll()
+            # y el procesado perdia el mensaje (at-most-once).
+            "enable.auto.offset.store": False,
         }
         self._consumer_cls = Consumer
 
@@ -66,9 +70,15 @@ class KafkaBus:
                     logger.error("Error de Kafka: %s", msg.error())
                     continue
                 try:
-                    yield json.loads(msg.value().decode("utf-8"))
-                except json.JSONDecodeError:
+                    # Un tombstone (valor None) o bytes no UTF-8 tumbaban el generador y
+                    # con el el detector entero (mensaje envenenado).
+                    message = json.loads(msg.value())
+                except (TypeError, ValueError):
                     logger.warning("Mensaje no-JSON descartado")
+                else:
+                    # Al reanudarse el generador, el consumidor ya proceso el mensaje.
+                    yield message
+                consumer.store_offsets(message=msg)
         finally:
             consumer.close()
 
