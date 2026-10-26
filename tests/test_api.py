@@ -170,7 +170,8 @@ def test_api_key_obligatoria_si_esta_configurada(model_dir, tmp_path):
         ok = c.post("/score", json=NORMAL_TX, headers={"X-API-Key": "s3creta"})
         assert ok.status_code == 200
         # Una clave no ASCII es un 401, no un error del servidor
-        assert c.get("/alerts", headers={"X-API-Key": "contraseña".encode("latin-1")}).status_code == 401
+        headers = {"X-API-Key": "contraseña".encode("latin-1")}
+        assert c.get("/alerts", headers=headers).status_code == 401
 
 
 def test_produccion_sin_api_key_no_expone_datos(model_dir, tmp_path):
