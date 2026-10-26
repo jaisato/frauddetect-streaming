@@ -82,7 +82,7 @@ Cobertura: simulador (reproducibilidad, proporción de fraude, orden temporal), 
 
 ## 🏭 Despliegue a producción (VPS netcup + VPN)
 
-Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Resumen: `setup-vps.sh` → peers WireGuard → login GHCR → `/opt/frauddetect-streaming` + `.env` (password Postgres, umbral) → `git tag v1.0.0 && git push --tags`. La API solo es accesible por la VPN (Caddy TLS); Kafka/Redis/Postgres jamás se exponen. El simulador en producción se activa solo para demos: `docker compose -f docker-compose.prod.yml --profile demo up -d simulator`. Escalar el detector: `--scale detector=3` (mismo `group.id` de Kafka → reparto de particiones; estado compartido en Redis).
+Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Resumen: `setup-vps.sh` → peers WireGuard → login GHCR → `/opt/frauddetect-streaming` + `.env` (password Postgres, umbral) → `git tag v1.0.0 && git push --tags`. La API solo es accesible por la VPN (Caddy TLS) y exige la cabecera `X-API-Key` (`FRAUD_API_KEY`, obligatoria en producción) en todo salvo `/health`; Kafka/Redis/Postgres jamás se exponen. El simulador en producción se activa solo para demos: `docker compose -f docker-compose.prod.yml --profile demo up -d simulator`. Escalar el detector: `--scale detector=3` (mismo `group.id` de Kafka → reparto de particiones; estado compartido en Redis).
 
 ## 🧠 Decisiones de diseño
 

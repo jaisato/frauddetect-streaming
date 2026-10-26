@@ -130,6 +130,8 @@ Configura en *Settings -> Secrets and variables -> Actions*:
 - [x] `ufw` deniega todo excepto 22/tcp y 51820/udp; la API solo escucha en la VPN.
 - [x] Caddy solo publica 80/443 en `VPN_BIND_IP` (obligatoria en `.env`): los puertos que publica
       Docker se saltan `ufw`, asi que esa IP de enlace es el control de acceso real.
+- [x] La API exige `X-API-Key` (`FRAUD_API_KEY`, obligatoria en `.env`) en todo salvo `/health`:
+      la VPN no distingue quien puede leer alertas o escribir en el estado de las tarjetas.
 - [x] Contenedores con usuario no root y limites de memoria.
 - [x] Imagenes ancladas por tag inmutable (semver + sha) publicadas en GHCR.
 - [x] Secretos solo en GitHub Secrets y `.env` del VPS (permisos 600, fuera de git).

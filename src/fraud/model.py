@@ -41,9 +41,11 @@ def build_training_matrix(
 
 def train(model_dir: str, n_events: int = 8000, seed: int = 42) -> dict:
     x, y = build_training_matrix(n_events=n_events, seed=seed)
-    x_train, x_test, y_train, y_test = train_test_split(
-        x, y, test_size=0.25, random_state=seed, stratify=y
-    )
+    # Particion temporal (el flujo viene ordenado en el tiempo): con una particion
+    # aleatoria, transacciones de un mismo episodio de fraude y de la misma tarjeta
+    # (cuyas features dependen de las anteriores) caian a ambos lados y las metricas
+    # evaluaban un pasado ya visto en vez del futuro que puntuara el detector.
+    x_train, x_test, y_train, y_test = train_test_split(x, y, test_size=0.25, shuffle=False)
     model = HistGradientBoostingClassifier(max_depth=6, max_iter=200, random_state=seed)
     model.fit(x_train, y_train)
 
@@ -57,6 +59,7 @@ def train(model_dir: str, n_events: int = 8000, seed: int = 42) -> dict:
             "average_precision": round(float(average_precision_score(y_test, proba)), 4),
             "fraud_rate": round(float(y.mean()), 4),
             "n_samples": int(len(y)),
+            "split": "temporal",
         },
     }
     path = Path(model_dir)

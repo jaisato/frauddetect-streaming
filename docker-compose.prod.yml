@@ -31,6 +31,7 @@ services:
       disable: true
     environment: &app_env
       FRAUD_ENVIRONMENT: production
+      FRAUD_API_KEY: ${FRAUD_API_KEY:?definir}
       FRAUD_BUS_BACKEND: kafka
       FRAUD_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       FRAUD_FEATURE_STORE_BACKEND: redis

@@ -62,3 +62,30 @@ def test_reasons_explican_anomalias():
     assert "rafaga_transacciones" in why
     assert "pais_inusual" in why
     assert "comercio_alto_riesgo" in why
+
+
+def test_transaccion_reentregada_no_altera_el_estado():
+    # Kafka entrega al menos una vez: la copia no cuenta como rafaga ni como historial
+    store = InMemoryFeatureStore()
+    base = 1_760_000_000.0
+    store.update_and_get(_tx(ts=base))
+    primera = store.update_and_get(_tx(ts=base + 600, amount=90.0))
+    copia = store.update_and_get(_tx(ts=base + 600, amount=90.0))
+    assert copia == primera
+    siguiente = store.update_and_get(_tx(ts=base + 1200))
+    assert siguiente.n_tx_1h == 2
+    assert siguiente.avg_amount_hist == 55.0
+
+
+def test_estado_redis_anterior_sin_seen_se_carga():
+    import json
+
+    from fraud.features import _CardState
+
+    raw = json.dumps(
+        {"recent": [[1.0, 10.0]], "hist_count": 1, "hist_sum": 10.0, "home_country": "ES"}
+    )
+    state = _CardState.from_json(raw)
+    assert state.seen == {}
+    restored = _CardState.from_json(state.to_json())
+    assert restored.recent == [(1.0, 10.0)]

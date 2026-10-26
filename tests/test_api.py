@@ -141,3 +141,41 @@ def test_score_rechaza_importe_infinito(client):
     )
     resp = client.post("/score", content=body, headers={"Content-Type": "application/json"})
     assert resp.status_code == 422
+
+
+def _client_con(model_dir, tmp_path, **overrides):
+    from fastapi.testclient import TestClient
+
+    from fraud.api.main import create_app
+    from fraud.config import Settings
+
+    settings = Settings(
+        model_dir=model_dir,
+        database_url=f"sqlite:///{tmp_path}/fraud_auth.db",
+        bus_backend="memory",
+        feature_store_backend="memory",
+        **overrides,
+    )
+    return TestClient(create_app(settings))
+
+
+def test_api_key_obligatoria_si_esta_configurada(model_dir, tmp_path):
+    with _client_con(model_dir, tmp_path, environment="test", api_key="s3creta") as c:
+        assert c.get("/health").status_code == 200
+        for path in ("/alerts", "/stats", "/model/info"):
+            assert c.get(path).status_code == 401
+            assert c.get(path, headers={"X-API-Key": "otra"}).status_code == 401
+            assert c.get(path, headers={"X-API-Key": "s3creta"}).status_code == 200
+        assert c.post("/score", json=NORMAL_TX).status_code == 401
+        ok = c.post("/score", json=NORMAL_TX, headers={"X-API-Key": "s3creta"})
+        assert ok.status_code == 200
+        # Una clave no ASCII es un 401, no un error del servidor
+        headers = {"X-API-Key": "contraseña".encode("latin-1")}
+        assert c.get("/alerts", headers=headers).status_code == 401
+
+
+def test_produccion_sin_api_key_no_expone_datos(model_dir, tmp_path):
+    with _client_con(model_dir, tmp_path, environment="production") as c:
+        assert c.get("/health").status_code == 200
+        assert c.get("/alerts").status_code == 503
+        assert c.post("/score", json=NORMAL_TX).status_code == 503

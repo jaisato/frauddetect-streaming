@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
 import math
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -54,6 +55,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         yield
 
+    def require_api_key(
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> None:
+        # /score escribe en el estado de las tarjetas (Redis) y persiste alertas, y
+        # /alerts expone datos de tarjetas: no basta con estar dentro de la VPN.
+        expected = settings.api_key
+        if not expected:
+            if settings.environment.lower() in {"prod", "production"}:
+                raise HTTPException(503, "FRAUD_API_KEY no configurada en produccion")
+            return
+        # En bytes: compare_digest rechaza (TypeError -> 500) str con caracteres no ASCII
+        if not x_api_key or not hmac.compare_digest(
+            x_api_key.encode("utf-8"), expected.encode("utf-8")
+        ):
+            raise HTTPException(401, "API key invalida o ausente")
+
+    protected = [Depends(require_api_key)]
+
     app = FastAPI(
         title="FraudDetect Streaming",
         description="Deteccion de fraude en tiempo real: alertas y scoring bajo demanda.",
@@ -84,11 +103,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "environment": settings.environment,
         }
 
-    @app.get("/model/info", tags=["modelo"])
+    @app.get("/model/info", tags=["modelo"], dependencies=protected)
     def model_info(request: Request):
         return request.app.state.model_metadata
 
-    @app.post("/score", tags=["scoring"])
+    @app.post("/score", tags=["scoring"], dependencies=protected)
     def score(request: Request, tx: Transaction):
         outcome = request.app.state.scorer.process(tx.model_dump())
         return {
@@ -99,7 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "threshold": settings.alert_threshold,
         }
 
-    @app.get("/alerts", tags=["alertas"])
+    @app.get("/alerts", tags=["alertas"], dependencies=protected)
     def list_alerts(
         request: Request,
         card_id: str | None = Query(default=None),
@@ -118,7 +137,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             alerts = session.scalars(query).all()
         return {"alerts": [a.to_dict() for a in alerts]}
 
-    @app.get("/alerts/{alert_id}", tags=["alertas"])
+    @app.get("/alerts/{alert_id}", tags=["alertas"], dependencies=protected)
     def get_alert(request: Request, alert_id: str):
         with request.app.state.session_factory() as session:
             alert = session.get(Alert, alert_id)
@@ -126,7 +145,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Alerta no encontrada")
         return alert.to_dict()
 
-    @app.get("/stats", tags=["sistema"])
+    @app.get("/stats", tags=["sistema"], dependencies=protected)
     def stats(request: Request):
         with request.app.state.session_factory() as session:
             total = session.execute(select(func.count(Alert.id))).scalar() or 0
