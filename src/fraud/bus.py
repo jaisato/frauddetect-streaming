@@ -8,6 +8,14 @@ from collections import defaultdict
 from collections.abc import Iterator
 from typing import Any, Protocol
 
+try:
+    from confluent_kafka import KafkaException
+except ImportError:  # pragma: no cover - entornos sin confluent-kafka (tests, bus en memoria)
+
+    class KafkaException(Exception):  # type: ignore[no-redef]
+        """Sustituto del KafkaException real cuando confluent-kafka no esta instalado."""
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,7 +67,7 @@ class KafkaBus:
 
     def consume(self, topic: str) -> Iterator[dict[str, Any]]:
         consumer = self._consumer_cls(self._consumer_config)
-        consumer.subscribe([topic])
+        consumer.subscribe([topic], on_revoke=_confirmar_offsets_al_perder_particiones)
         logger.info("Consumiendo de %s", topic)
         try:
             while True:
@@ -78,9 +86,36 @@ class KafkaBus:
                 else:
                     # Al reanudarse el generador, el consumidor ya proceso el mensaje.
                     yield message
-                consumer.store_offsets(message=msg)
+                _guardar_offset(consumer, msg)
         finally:
             consumer.close()
+
+
+def _guardar_offset(consumer: Any, msg: Any) -> None:
+    """Guarda el offset del mensaje ya procesado sin que un rebalanceo tumbe el consumidor.
+
+    Si el grupo se rebalancea mientras se procesaba el mensaje, la particion ya no es
+    nuestra y store_offsets() falla con KafkaException (_STATE). No es un error del
+    detector: el nuevo dueño de la particion releera el mensaje desde el ultimo offset
+    confirmado (at-least-once), asi que basta con registrarlo y seguir con poll().
+    """
+    try:
+        consumer.store_offsets(message=msg)
+    except KafkaException as exc:
+        logger.warning("No se pudo guardar el offset (¿rebalanceo en curso?): %s", exc)
+
+
+def _confirmar_offsets_al_perder_particiones(consumer: Any, partitions: Any) -> None:
+    """Antes de ceder particiones, confirma de forma sincrona los offsets guardados.
+
+    Asi el nuevo dueño arranca justo detras del ultimo mensaje procesado en vez de
+    repetir todo lo consumido desde el ultimo auto-commit. Sin offsets pendientes,
+    commit() falla con _NO_OFFSET y no hay nada que confirmar.
+    """
+    try:
+        consumer.commit(asynchronous=False)
+    except KafkaException as exc:
+        logger.warning("No se pudieron confirmar los offsets al perder particiones: %s", exc)
 
 
 def build_bus(settings) -> MessageBus:
