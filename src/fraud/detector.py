@@ -9,8 +9,11 @@ dependencias), por lo que se testea integro con backends en memoria.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from fraud.bus import MessageBus
@@ -20,6 +23,19 @@ from fraud.domain import Transaction
 from fraud.features import FeatureStore, build_vector, reasons
 
 logger = logging.getLogger(__name__)
+
+# Esperas entre reintentos ante un fallo de infraestructura (Redis, BD, bus).
+RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
+
+
+class InvalidMessage(ValueError):
+    """El mensaje no es una transaccion valida: reintentarlo no sirve de nada."""
+
+
+def _describe_invalid(exc: ValidationError) -> list[str]:
+    # Solo campo y tipo de error: str(exc) incluye los valores recibidos
+    # (tarjeta, importe...), que no deben acabar en los logs.
+    return [".".join(str(p) for p in err["loc"]) + ":" + err["type"] for err in exc.errors()]
 
 
 @dataclass(frozen=True)
@@ -46,6 +62,8 @@ class FraudDetector:
         self.settings = settings
 
     def process(self, payload: dict) -> ScoringOutcome:
+        if not isinstance(payload, dict):
+            raise InvalidMessage(f"se esperaba un objeto JSON, llego {type(payload).__name__}")
         payload = {k: v for k, v in payload.items() if not k.startswith("_")}
         tx = Transaction(**payload)
         online = self.feature_store.update_and_get(tx)
@@ -95,13 +113,57 @@ class FraudDetector:
                 return False
         return True
 
-    def run_forever(self) -> None:
+    def run_forever(
+        self,
+        retry_delays: Sequence[float] = RETRY_DELAYS_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         logger.info("Detector arrancado (umbral=%.2f)", self.settings.alert_threshold)
         for payload in self.bus.consume(self.settings.transactions_topic):
+            self._handle(payload, retry_delays, sleep)
+
+    def _handle(
+        self,
+        payload,
+        retry_delays: Sequence[float],
+        sleep: Callable[[float], None],
+    ) -> None:
+        """Procesa un mensaje distinguiendo mensaje invalido de fallo de infraestructura.
+
+        Antes cualquier excepcion se registraba como "mensaje invalido" y se
+        descartaba, y el bus guardaba igualmente su offset: una caida breve de
+        Redis o de PostgreSQL perdia todas las transacciones consumidas mientras
+        duraba (y el log volcaba el payload entero, con tarjeta e importe).
+
+        - Mensaje invalido: se descarta y se registra sin sus valores.
+        - Fallo de infraestructura: se reintenta con espera creciente; si persiste
+          se relanza, el consumidor se cierra SIN guardar el offset de este
+          mensaje y el proceso termina (Compose lo reinicia: restart
+          unless-stopped). Kafka lo vuelve a entregar y el procesado es
+          idempotente (features por tx_id y alerta unica por tx_id).
+        """
+        tx_id = payload.get("tx_id") if isinstance(payload, dict) else None
+        for attempt in range(len(retry_delays) + 1):
             try:
                 self.process(payload)
-            except Exception:  # noqa: BLE001 - el consumidor no debe morir
-                logger.exception("Mensaje invalido descartado: %s", payload)
+                return
+            except ValidationError as exc:
+                logger.warning("Mensaje invalido descartado tx_id=%s errores=%s",
+                               tx_id, _describe_invalid(exc))
+                return
+            except InvalidMessage as exc:
+                logger.warning("Mensaje invalido descartado: %s", exc)
+                return
+            except Exception as exc:  # noqa: BLE001 - se reintenta y, si persiste, se relanza
+                if attempt >= len(retry_delays):
+                    logger.error("Fallo persistente procesando tx_id=%s (%s): se reinicia "
+                                 "el detector sin confirmar el mensaje",
+                                 tx_id, type(exc).__name__)
+                    raise
+                delay = retry_delays[attempt]
+                logger.warning("Fallo procesando tx_id=%s (%s); reintento en %.1fs",
+                               tx_id, type(exc).__name__, delay)
+                sleep(delay)
 
 
 def main() -> None:
