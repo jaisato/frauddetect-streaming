@@ -137,3 +137,75 @@ def test_alerta_duplicada_concurrente_no_rompe(detector):
     det.session_factory = original
     with original() as session:
         assert session.query(Alert).filter_by(tx_id=tx.tx_id).count() == 1
+
+
+def _tx_payload(tx_id="11111111-1111-1111-1111-111111111111"):
+    return {"tx_id": tx_id, "card_id": "card-retry", "amount": 25.0, "country": "ES",
+            "merchant_category": "supermercado", "timestamp": 1_760_000_000.0}
+
+
+class _FlakyStore:
+    """Feature store que falla `failures` veces (p. ej. Redis caido) y luego funciona."""
+
+    def __init__(self, inner, failures):
+        self.inner, self.failures, self.calls = inner, failures, 0
+
+    def update_and_get(self, tx):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise ConnectionError("redis caido")
+        return self.inner.update_and_get(tx)
+
+
+def test_fallo_transitorio_de_infraestructura_se_reintenta(detector):
+    det, bus = detector
+    det.feature_store = _FlakyStore(det.feature_store, failures=2)
+    bus.publish(det.settings.transactions_topic, _tx_payload())
+    sleeps = []
+    det.run_forever(retry_delays=(1, 2, 4), sleep=sleeps.append)
+    assert sleeps == [1, 2]
+    assert det.feature_store.calls == 3
+
+
+def test_fallo_persistente_se_relanza_sin_descartar_el_mensaje(detector):
+    import pytest
+
+    det, bus = detector
+    det.feature_store = _FlakyStore(det.feature_store, failures=99)
+    bus.publish(det.settings.transactions_topic, _tx_payload())
+    bus.publish(det.settings.transactions_topic,
+                _tx_payload("22222222-2222-2222-2222-222222222222"))
+    sleeps = []
+    with pytest.raises(ConnectionError):
+        det.run_forever(retry_delays=(1, 2), sleep=sleeps.append)
+    assert sleeps == [1, 2]
+    # El detector se detiene en el mensaje que falla: el siguiente no se consume.
+    assert bus.pending(det.settings.transactions_topic) == 1
+
+
+def test_mensaje_invalido_se_descarta_sin_volcar_sus_datos(detector, caplog):
+    det, bus = detector
+    bad = _tx_payload() | {"card_id": "TARJETA-SECRETA", "amount": -5}
+    bus.publish(det.settings.transactions_topic, bad)
+    bus.publish(det.settings.transactions_topic, ["no", "es", "un", "objeto"])
+    bus.publish(det.settings.transactions_topic,
+                _tx_payload("33333333-3333-3333-3333-333333333333"))
+    sleeps = []
+    with caplog.at_level("WARNING"):
+        det.run_forever(sleep=sleeps.append)
+    assert sleeps == []
+    assert bus.pending(det.settings.transactions_topic) == 0
+    assert "TARJETA-SECRETA" not in caplog.text
+    assert "amount:greater_than" in caplog.text
+
+
+def test_el_tx_id_sin_validar_se_registra_acotado_y_sin_saltos_de_linea(detector, caplog):
+    det, bus = detector
+    # 36 caracteres como mucho y con %r: ni entradas de log fabricadas ni un tx_id
+    # de kilobytes (el mensaje aun no ha pasado por Transaction).
+    bus.publish(det.settings.transactions_topic, _tx_payload("ab\ncd" + "x" * 60))
+    with caplog.at_level("WARNING"):
+        det.run_forever(sleep=lambda s: None)
+    assert bus.pending(det.settings.transactions_topic) == 0
+    assert "ab\ncd" not in caplog.text
+    assert "'ab\\ncd" + "x" * 31 + "'" in caplog.text
