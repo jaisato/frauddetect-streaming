@@ -62,8 +62,21 @@ class KafkaBus:
         self._consumer_cls = Consumer
 
     def publish(self, topic: str, message: dict[str, Any]) -> None:
-        self._producer.produce(topic, json.dumps(message).encode("utf-8"))
+        value = json.dumps(message).encode("utf-8")
+        try:
+            self._producer.produce(topic, value, on_delivery=_informar_entrega)
+        except BufferError:
+            # Cola local del productor llena: se atienden entregas pendientes y se
+            # reintenta una vez en lugar de propagar el error al detector.
+            self._producer.poll(1.0)
+            self._producer.produce(topic, value, on_delivery=_informar_entrega)
         self._producer.poll(0)
+
+    def flush(self, timeout: float = 10.0) -> None:
+        """Entrega lo que quede en la cola del productor (alertas ya persistidas)."""
+        pendientes = self._producer.flush(timeout)
+        if pendientes:
+            logger.error("%d mensajes sin entregar a Kafka al cerrar el productor", pendientes)
 
     def consume(self, topic: str) -> Iterator[dict[str, Any]]:
         consumer = self._consumer_cls(self._consumer_config)
@@ -89,6 +102,15 @@ class KafkaBus:
                 _guardar_offset(consumer, msg)
         finally:
             consumer.close()
+            # Las alertas se publican de forma asincrona: sin flush, al parar o
+            # reiniciar el detector se perdian las que seguian en la cola local, y
+            # como la alerta ya esta en BD una reentrega no la vuelve a publicar.
+            self.flush()
+
+
+def _informar_entrega(err: Any, msg: Any) -> None:
+    if err is not None:
+        logger.error("No se pudo entregar un mensaje a Kafka (%s): %s", msg.topic(), err)
 
 
 def _guardar_offset(consumer: Any, msg: Any) -> None:

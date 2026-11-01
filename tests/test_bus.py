@@ -44,10 +44,32 @@ class _FakeConsumer:
         self.closed = True
 
 
-def _bus_con(consumer):
+class _FakeProducer:
+    def __init__(self, buffer_lleno=0, pendientes_al_cerrar=0):
+        self.produced = []
+        self.flushes = []
+        self._buffer_lleno = buffer_lleno
+        self._pendientes = pendientes_al_cerrar
+
+    def produce(self, topic, value, on_delivery=None):
+        if self._buffer_lleno:
+            self._buffer_lleno -= 1
+            raise BufferError("Local: Queue full")
+        self.produced.append((topic, json.loads(value)))
+
+    def poll(self, timeout):
+        return 0
+
+    def flush(self, timeout):
+        self.flushes.append(timeout)
+        return self._pendientes
+
+
+def _bus_con(consumer, producer=None):
     bus = KafkaBus.__new__(KafkaBus)
     bus._consumer_config = {}
     bus._consumer_cls = lambda config: consumer
+    bus._producer = producer or _FakeProducer()
     return bus
 
 
@@ -95,3 +117,24 @@ def test_al_perder_particiones_se_confirman_los_offsets_guardados():
     assert consumer.commits == [False, False]
     stream.close()
     assert consumer.closed
+
+
+def test_al_cerrar_el_consumidor_se_vacia_la_cola_del_productor():
+    producer = _FakeProducer()
+    bus = _bus_con(_FakeConsumer([_msg(1)]), producer)
+    stream = bus.consume("transactions")
+    assert next(stream) == {"n": 1}
+    bus.publish("fraud-alerts", {"tx_id": "t1"})
+    # Un fallo del detector cierra el generador: las alertas encoladas se entregan
+    stream.close()
+    assert producer.flushes and producer.produced == [("fraud-alerts", {"tx_id": "t1"})]
+
+
+def test_cola_del_productor_llena_se_reintenta(caplog):
+    producer = _FakeProducer(buffer_lleno=1, pendientes_al_cerrar=2)
+    bus = _bus_con(_FakeConsumer([]), producer)
+    bus.publish("fraud-alerts", {"tx_id": "t1"})
+    assert producer.produced == [("fraud-alerts", {"tx_id": "t1"})]
+    with caplog.at_level("ERROR"):
+        bus.flush(timeout=0.1)
+    assert "2 mensajes sin entregar" in caplog.text
