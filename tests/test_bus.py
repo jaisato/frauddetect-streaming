@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from fraud.bus import KafkaBus, KafkaException
 
 
@@ -15,13 +17,14 @@ class _Msg:
 
 
 class _FakeConsumer:
-    def __init__(self, messages, fallar_store_en=()):
+    def __init__(self, messages, fallar_store_en=(), fallar_close=False):
         self.messages = list(messages)
         self.stored = []
         self.commits = []
         self.on_revoke = None
         self.closed = False
         self._fallar_store_en = set(fallar_store_en)
+        self._fallar_close = fallar_close
 
     def subscribe(self, topics, **callbacks):
         self.on_revoke = callbacks.get("on_revoke")
@@ -42,6 +45,9 @@ class _FakeConsumer:
 
     def close(self):
         self.closed = True
+        if self._fallar_close:
+            # close() confirma offsets: con el broker caido lanza KafkaException
+            raise KafkaException("Local: Broker transport failure")
 
 
 class _FakeProducer:
@@ -138,3 +144,16 @@ def test_cola_del_productor_llena_se_reintenta(caplog):
     with caplog.at_level("ERROR"):
         bus.flush(timeout=0.1)
     assert "2 mensajes sin entregar" in caplog.text
+
+
+def test_si_falla_el_cierre_del_consumidor_se_vacia_igualmente_la_cola_del_productor():
+    producer = _FakeProducer()
+    consumer = _FakeConsumer([_msg(1)], fallar_close=True)
+    bus = _bus_con(consumer, producer)
+    stream = bus.consume("transactions")
+    assert next(stream) == {"n": 1}
+    bus.publish("fraud-alerts", {"tx_id": "t1"})
+    with pytest.raises(KafkaException):
+        stream.close()
+    assert consumer.closed
+    assert producer.flushes and producer.produced == [("fraud-alerts", {"tx_id": "t1"})]

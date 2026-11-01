@@ -101,11 +101,15 @@ class KafkaBus:
                     yield message
                 _guardar_offset(consumer, msg)
         finally:
-            consumer.close()
             # Las alertas se publican de forma asincrona: sin flush, al parar o
             # reiniciar el detector se perdian las que seguian en la cola local, y
             # como la alerta ya esta en BD una reentrega no la vuelve a publicar.
-            self.flush()
+            # El flush va en su propio finally: si close() lanza (KafkaException al
+            # confirmar offsets con el broker caido) las alertas se entregan igual.
+            try:
+                consumer.close()
+            finally:
+                self.flush()
 
 
 def _informar_entrega(err: Any, msg: Any) -> None:

@@ -197,3 +197,15 @@ def test_mensaje_invalido_se_descarta_sin_volcar_sus_datos(detector, caplog):
     assert bus.pending(det.settings.transactions_topic) == 0
     assert "TARJETA-SECRETA" not in caplog.text
     assert "amount:greater_than" in caplog.text
+
+
+def test_el_tx_id_sin_validar_se_registra_acotado_y_sin_saltos_de_linea(detector, caplog):
+    det, bus = detector
+    # 36 caracteres como mucho y con %r: ni entradas de log fabricadas ni un tx_id
+    # de kilobytes (el mensaje aun no ha pasado por Transaction).
+    bus.publish(det.settings.transactions_topic, _tx_payload("ab\ncd" + "x" * 60))
+    with caplog.at_level("WARNING"):
+        det.run_forever(sleep=lambda s: None)
+    assert bus.pending(det.settings.transactions_topic) == 0
+    assert "ab\ncd" not in caplog.text
+    assert "'ab\\ncd" + "x" * 31 + "'" in caplog.text

@@ -141,14 +141,27 @@ class FraudDetector:
           mensaje y el proceso termina (Compose lo reinicia: restart
           unless-stopped). Kafka lo vuelve a entregar y el procesado es
           idempotente (features por tx_id y alerta unica por tx_id).
+
+        Decision pendiente (no implementada): hoy cualquier excepcion que no sea
+        de validacion se considera de infraestructura. Un fallo determinista para
+        un mensaje concreto (un bug ante un payload no previsto, un estado de
+        tarjeta corrupto en Redis) reiniciaria el detector en bucle sobre ese
+        mensaje y detendria la particion entera. La alternativa es reintentar y
+        relanzar solo una lista blanca (redis.exceptions.RedisError,
+        sqlalchemy.exc.OperationalError/InterfaceError, KafkaException,
+        BufferError, OSError) y descartar, o enviar a un topico dead-letter, el
+        resto.
         """
-        tx_id = payload.get("tx_id") if isinstance(payload, dict) else None
+        raw_id = payload.get("tx_id") if isinstance(payload, dict) else None
+        # Viene del payload sin validar: se acota a la longitud de un tx_id valido y
+        # se registra con %r para que un salto de linea no fabrique entradas de log.
+        tx_id = None if raw_id is None else str(raw_id)[:36]
         for attempt in range(len(retry_delays) + 1):
             try:
                 self.process(payload)
                 return
             except ValidationError as exc:
-                logger.warning("Mensaje invalido descartado tx_id=%s errores=%s",
+                logger.warning("Mensaje invalido descartado tx_id=%r errores=%s",
                                tx_id, _describe_invalid(exc))
                 return
             except InvalidMessage as exc:
@@ -156,12 +169,12 @@ class FraudDetector:
                 return
             except Exception as exc:  # noqa: BLE001 - se reintenta y, si persiste, se relanza
                 if attempt >= len(retry_delays):
-                    logger.error("Fallo persistente procesando tx_id=%s (%s): se reinicia "
+                    logger.error("Fallo persistente procesando tx_id=%r (%s): se reinicia "
                                  "el detector sin confirmar el mensaje",
                                  tx_id, type(exc).__name__)
                     raise
                 delay = retry_delays[attempt]
-                logger.warning("Fallo procesando tx_id=%s (%s); reintento en %.1fs",
+                logger.warning("Fallo procesando tx_id=%r (%s); reintento en %.1fs",
                                tx_id, type(exc).__name__, delay)
                 sleep(delay)
 
