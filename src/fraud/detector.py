@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.exc import IntegrityError
 
-from fraud.bus import KafkaException, MessageBus
+from fraud.bus import DeliveryError, KafkaException, MessageBus
 from fraud.config import Settings
 from fraud.db import Alert
 from fraud.domain import Transaction
@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 
 # Esperas entre reintentos ante un fallo transitorio o sistemico (Redis, BD, bus).
 RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
+# Espera maxima a que Kafka confirme la entrega en el dead-letter antes de que el bus
+# guarde el offset del mensaje original.
+DLQ_DELIVERY_TIMEOUT_SECONDS = 10.0
 
 
 class InvalidMessage(ValueError):
@@ -72,15 +75,53 @@ _SQLALCHEMY_TRANSITORIOS = (
 _ESQUEMA_DE_BD = (sa_exc.ProgrammingError, sa_exc.NoSuchTableError, sa_exc.NoSuchColumnError)
 
 
+# Codigos con los que Redis rechaza todas las escrituras (o todos los comandos) por su
+# propio estado y no por el mensaje: memoria llena, replica de solo lectura tras un
+# failover, volcado a disco fallido, autenticacion, carga del volcado, script
+# bloqueante, cluster caido o rehaciendo slots. redis-py da algunos con subclase
+# propia y sin el codigo; el resto, como ResponseError con el mensaje del servidor,
+# que empieza por el codigo (tras _MARCA_PIPELINE_REDIS si el comando iba dentro de
+# MULTI/EXEC, como la escritura de RedisFeatureStore).
+_CODIGOS_REDIS_SISTEMICOS = frozenset(
+    {"OOM", "READONLY", "MISCONF", "NOAUTH", "WRONGPASS", "LOADING", "BUSY",
+     "CLUSTERDOWN", "TRYAGAIN", "MASTERDOWN"}
+)
+_MARCA_PIPELINE_REDIS = " of pipeline caused error: "
+
+
 @functools.cache
-def _redis_transitorios() -> tuple[type[Exception], ...]:
+def _redis_exc():
     try:
-        from redis import exceptions as redis_exc
+        from redis import exceptions
     except ImportError:  # pragma: no cover - sin redis no hay feature store Redis
-        return ()
-    # No heredan del ConnectionError/TimeoutError de Python sino de RedisError.
-    # BusyLoadingError (Redis cargando el volcado) es una subclase de ConnectionError.
-    return (redis_exc.ConnectionError, redis_exc.TimeoutError)
+        return None
+    return exceptions
+
+
+def _redis_transitorio_o_sistemico(exc: Exception, redis_exc) -> bool:
+    # Conexion o timeout: no heredan de los de Python sino de RedisError. Incluyen
+    # BusyLoadingError (LOADING) y AuthenticationError (NOAUTH, WRONGPASS).
+    if isinstance(exc, (redis_exc.ConnectionError, redis_exc.TimeoutError)):
+        return True
+    # Rechazos con subclase propia: OOM, READONLY, permisos ACL que faltan (NOPERM),
+    # AUTH que el servidor no acepta y, con el cliente de cluster, CLUSTERDOWN,
+    # MASTERDOWN (subclase de ClusterDownError) y TRYAGAIN.
+    sistemicos = (
+        redis_exc.OutOfMemoryError,
+        redis_exc.ReadOnlyError,
+        redis_exc.NoPermissionError,
+        redis_exc.AuthenticationWrongNumberOfArgsError,
+        redis_exc.ClusterDownError,
+        redis_exc.TryAgainError,
+    )
+    if isinstance(exc, sistemicos):
+        return True
+    if isinstance(exc, redis_exc.ResponseError) and exc.args and isinstance(exc.args[0], str):
+        mensaje = exc.args[0].partition(_MARCA_PIPELINE_REDIS)[2] or exc.args[0]
+        return mensaje.split(" ", 1)[0] in _CODIGOS_REDIS_SISTEMICOS
+    # El resto (WRONGTYPE y demas errores ligados a la clave o al comando) es del
+    # mensaje: permanente.
+    return False
 
 
 def _kafka_transitorio(exc: KafkaException) -> bool:
@@ -98,22 +139,31 @@ def es_fallo_transitorio_o_sistemico(exc: BaseException) -> bool:
     """True si el fallo es del entorno y no del mensaje: se reintenta y, si persiste, para.
 
     - Transitorio: errores de conexion o timeout de Redis, de la BD o de red, la
-      cola local del productor llena y los errores de Kafka que se pueden reintentar
-      (o los fatales, que solo arregla el reinicio).
-    - Sistemico: el esquema de la BD no corresponde al codigo (ProgrammingError,
-      NoSuchTableError, NoSuchColumnError). Afecta a todos los mensajes que generan
-      alerta: mejor parar el detector y que Kafka los reentregue cuando se arregle.
+      cola local del productor llena, los errores de Kafka que se pueden reintentar
+      (o los fatales, que solo arregla el reinicio) y una entrega al dead-letter que
+      Kafka no confirma (DeliveryError).
+    - Sistemico: afecta a todos los mensajes. El esquema de la BD no corresponde al
+      codigo (ProgrammingError, NoSuchTableError, NoSuchColumnError) o Redis rechaza
+      todas las escrituras (memoria llena, replica de solo lectura, MISCONF,
+      permisos, cluster caido...). Mejor parar el detector y que Kafka reentregue
+      los mensajes cuando se arregle.
 
     Todo lo demas es un fallo permanente del propio mensaje (un bug ante un payload
-    no previsto, el estado corrupto de una tarjeta, un DataError): se repetiria
-    igual en cada reintento y los demas mensajes si se pueden procesar.
+    no previsto, el estado corrupto de una tarjeta, un DataError, un WRONGTYPE de
+    Redis): se repetiria igual en cada reintento y los demas mensajes si se pueden
+    procesar.
     """
     if isinstance(exc, _TRANSITORIOS_DE_PYTHON):
         return True
+    if isinstance(exc, DeliveryError):
+        return True
     if isinstance(exc, OSError) and exc.errno in _ERRNOS_DE_RED:
         return True
-    if isinstance(exc, _SQLALCHEMY_TRANSITORIOS + _ESQUEMA_DE_BD + _redis_transitorios()):
+    if isinstance(exc, _SQLALCHEMY_TRANSITORIOS + _ESQUEMA_DE_BD):
         return True
+    redis_exc = _redis_exc()
+    if redis_exc is not None and isinstance(exc, redis_exc.RedisError):
+        return _redis_transitorio_o_sistemico(exc, redis_exc)
     if isinstance(exc, sa_exc.DBAPIError) and exc.connection_invalidated:
         # SQLAlchemy detecto una desconexion aunque el driver la diera con otra clase.
         return True
@@ -177,6 +227,9 @@ class FraudDetector:
             # Kafka entrega al menos una vez: una transaccion repetida no vuelve a
             # publicar en fraud-alerts una alerta que ya se persistio y publico.
             if self._persist_alert(tx, score, why):
+                # Asincrona: el bus guarda el offset sin esperar a que Kafka confirme
+                # la entrega (limitacion documentada en el README, «Fallos al
+                # procesar un mensaje»).
                 self.bus.publish(
                     self.settings.alerts_topic,
                     {"tx_id": tx.tx_id, "card_id": tx.card_id, "score": round(score, 4),
@@ -248,7 +301,8 @@ class FraudDetector:
           sigue con el siguiente mensaje: el bus guarda su offset.
 
         Los mensajes descartados (invalidos o permanentes) se publican en el
-        topico dead-letter si FRAUD_DLQ_TOPIC esta definido.
+        topico dead-letter si FRAUD_DLQ_TOPIC esta definido, y su offset solo se
+        guarda cuando Kafka confirma esa entrega.
         """
         raw_id = payload.get("tx_id") if isinstance(payload, dict) else None
         # Viene del payload sin validar: se acota a la longitud de un tx_id valido y
@@ -289,7 +343,11 @@ class FraudDetector:
                 sleep(delay)
 
     def _enviar_a_dlq(self, payload, tx_id, motivo: str, exc: Exception) -> None:
-        """Publica el mensaje descartado en el topico dead-letter, si hay uno."""
+        """Publica el mensaje descartado en el topico dead-letter, si hay uno.
+
+        Espera a que Kafka confirme la entrega: al volver, el bus guarda el offset del
+        mensaje original, y si la entrega fallara despues el mensaje se perderia.
+        """
         topic = self.settings.dlq_topic
         if not topic:
             return
@@ -302,11 +360,12 @@ class FraudDetector:
         if isinstance(exc, ValidationError):
             envelope["errors"] = _describe_invalid(exc)
         try:
-            self.bus.publish(topic, envelope)
+            self.bus.publish_and_wait(topic, envelope, DLQ_DELIVERY_TIMEOUT_SECONDS)
         except Exception as pub_exc:  # noqa: BLE001 - se clasifica igual que el procesado
             if es_fallo_transitorio_o_sistemico(pub_exc):
-                # Sin el dead-letter disponible no se pierde el mensaje: se relanza
-                # sin guardar su offset y Kafka lo vuelve a entregar tras el reinicio.
+                # Dead-letter no disponible o entrega fallida o sin confirmar: no se
+                # pierde el mensaje, se relanza sin guardar su offset y Kafka lo
+                # vuelve a entregar tras el reinicio.
                 logger.error("No se pudo publicar en %s el mensaje descartado tx_id=%r (%s): "
                              "se reinicia el detector sin confirmarlo",
                              topic, tx_id, type(pub_exc).__name__)
