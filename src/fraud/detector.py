@@ -31,7 +31,7 @@ from fraud.features import FeatureStore, build_vector, reasons
 
 logger = logging.getLogger(__name__)
 
-# Esperas entre reintentos ante un fallo de infraestructura (Redis, BD, bus).
+# Esperas entre reintentos ante un fallo transitorio o sistemico (Redis, BD, bus).
 RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
 
 
@@ -66,6 +66,10 @@ _SQLALCHEMY_TRANSITORIOS = (
     sa_exc.DisconnectionError,
     sa_exc.TimeoutError,
 )
+# Esquema de la BD que no corresponde al codigo (tabla o columna inexistente,
+# permisos): no es transitorio, pero falla igual para todos los mensajes que generan
+# alerta. Descartarlos perderia en silencio todas las alertas; es un fallo sistemico.
+_ESQUEMA_DE_BD = (sa_exc.ProgrammingError, sa_exc.NoSuchTableError, sa_exc.NoSuchColumnError)
 
 
 @functools.cache
@@ -90,19 +94,25 @@ def _kafka_transitorio(exc: KafkaException) -> bool:
     return bool(err.retriable() or err.fatal() or err.code() == KafkaError._FATAL)
 
 
-def es_fallo_de_infraestructura(exc: BaseException) -> bool:
-    """True si el fallo es de la infraestructura (transitorio) y no del mensaje.
+def es_fallo_transitorio_o_sistemico(exc: BaseException) -> bool:
+    """True si el fallo es del entorno y no del mensaje: se reintenta y, si persiste, para.
 
-    Solo lo transitorio de verdad: errores de conexion o timeout de Redis, de la BD
-    o de red, la cola local del productor llena y los errores de Kafka que se pueden
-    reintentar. Todo lo demas (un bug ante un payload no previsto, el estado
-    corrupto de una tarjeta, un DataError) se repetiria igual en cada reintento.
+    - Transitorio: errores de conexion o timeout de Redis, de la BD o de red, la
+      cola local del productor llena y los errores de Kafka que se pueden reintentar
+      (o los fatales, que solo arregla el reinicio).
+    - Sistemico: el esquema de la BD no corresponde al codigo (ProgrammingError,
+      NoSuchTableError, NoSuchColumnError). Afecta a todos los mensajes que generan
+      alerta: mejor parar el detector y que Kafka los reentregue cuando se arregle.
+
+    Todo lo demas es un fallo permanente del propio mensaje (un bug ante un payload
+    no previsto, el estado corrupto de una tarjeta, un DataError): se repetiria
+    igual en cada reintento y los demas mensajes si se pueden procesar.
     """
     if isinstance(exc, _TRANSITORIOS_DE_PYTHON):
         return True
     if isinstance(exc, OSError) and exc.errno in _ERRNOS_DE_RED:
         return True
-    if isinstance(exc, _SQLALCHEMY_TRANSITORIOS + _redis_transitorios()):
+    if isinstance(exc, _SQLALCHEMY_TRANSITORIOS + _ESQUEMA_DE_BD + _redis_transitorios()):
         return True
     if isinstance(exc, sa_exc.DBAPIError) and exc.connection_invalidated:
         # SQLAlchemy detecto una desconexion aunque el driver la diera con otra clase.
@@ -223,12 +233,13 @@ class FraudDetector:
 
         - Mensaje invalido (ValidationError o un JSON que no es objeto): se
           descarta y se registra sin sus valores.
-        - Fallo de infraestructura (es_fallo_de_infraestructura): Redis, la BD o
-          Kafka no responden. Se reintenta con espera creciente; si persiste se
-          relanza, el consumidor se cierra SIN guardar el offset de este mensaje y
-          el proceso termina (Compose lo reinicia: restart unless-stopped). Kafka
-          lo vuelve a entregar y el procesado es idempotente (features por tx_id y
-          alerta unica por tx_id).
+        - Fallo transitorio o sistemico (es_fallo_transitorio_o_sistemico): Redis,
+          la BD o Kafka no responden, o el esquema de la BD no corresponde al
+          codigo. Se reintenta con espera creciente; si persiste se relanza, el
+          consumidor se cierra SIN guardar el offset de este mensaje y el proceso
+          termina (Compose lo reinicia: restart unless-stopped). Kafka lo vuelve a
+          entregar y el procesado es idempotente (features por tx_id y alerta
+          unica por tx_id).
         - Cualquier otro fallo es permanente para ESE mensaje (un bug ante un
           payload no previsto, el estado corrupto de una tarjeta en Redis, un
           DataError de la BD): ni reintentar ni reiniciar lo arregla, y relanzarlo
@@ -258,8 +269,8 @@ class FraudDetector:
                 logger.warning("Mensaje invalido descartado: %s", exc)
                 self._enviar_a_dlq(payload, tx_id, "invalid", exc)
                 return
-            except Exception as exc:  # noqa: BLE001 - infraestructura o fallo permanente
-                if not es_fallo_de_infraestructura(exc):
+            except Exception as exc:  # noqa: BLE001 - transitorio/sistemico o permanente
+                if not es_fallo_transitorio_o_sistemico(exc):
                     self.descartados["permanent"] += 1
                     logger.error("Fallo permanente procesando tx_id=%r (%s en %s): mensaje "
                                  "descartado (%d desde el arranque)", tx_id,
@@ -293,7 +304,7 @@ class FraudDetector:
         try:
             self.bus.publish(topic, envelope)
         except Exception as pub_exc:  # noqa: BLE001 - se clasifica igual que el procesado
-            if es_fallo_de_infraestructura(pub_exc):
+            if es_fallo_transitorio_o_sistemico(pub_exc):
                 # Sin el dead-letter disponible no se pierde el mensaje: se relanza
                 # sin guardar su offset y Kafka lo vuelve a entregar tras el reinicio.
                 logger.error("No se pudo publicar en %s el mensaje descartado tx_id=%r (%s): "

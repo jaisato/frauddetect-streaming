@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import exc as sa_exc
 
 from fraud.bus import InMemoryBus
-from fraud.detector import es_fallo_de_infraestructura
+from fraud.detector import es_fallo_transitorio_o_sistemico
 from fraud.simulator import BASE_TS, CustomerProfile, _fraud_episode, _normal_tx
 
 
@@ -240,20 +240,25 @@ def _dbapi(cls, **kwargs):
 
 
 @pytest.mark.parametrize(
-    ("exc", "infraestructura"),
+    ("exc", "se_reintenta"),
     [
+        # Transitorios: BD caida o desconectada, pool agotado, red, cola llena.
         (_dbapi(sa_exc.OperationalError), True),
         (_dbapi(sa_exc.InterfaceError), True),
         (sa_exc.DisconnectionError("conexion perdida"), True),
         (sa_exc.TimeoutError("QueuePool limit reached"), True),
-        (_dbapi(sa_exc.ProgrammingError, connection_invalidated=True), True),
-        (_dbapi(sa_exc.DataError), False),
-        (_dbapi(sa_exc.ProgrammingError), False),
+        (_dbapi(sa_exc.InternalError, connection_invalidated=True), True),
         (BufferError("Local: Queue full"), True),
         (ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"), True),
         (TimeoutError("timed out"), True),
         (socket.gaierror(socket.EAI_NONAME, "Name or service not known"), True),
         (OSError(errno.ENETUNREACH, "Network is unreachable"), True),
+        # Sistemicos: esquema de la BD sin migrar, falla para todos los mensajes.
+        (_dbapi(sa_exc.ProgrammingError), True),
+        (sa_exc.NoSuchTableError("alerts"), True),
+        (sa_exc.NoSuchColumnError("score"), True),
+        # Permanentes: propios del mensaje.
+        (_dbapi(sa_exc.DataError), False),
         (FileNotFoundError(errno.ENOENT, "No such file or directory"), False),
         (KeyError("recent"), False),
         (ValueError("estado corrupto"), False),
@@ -261,26 +266,26 @@ def _dbapi(cls, **kwargs):
     ],
     ids=lambda v: type(v).__name__ if isinstance(v, BaseException) else None,
 )
-def test_clasificacion_de_fallos(exc, infraestructura):
-    assert es_fallo_de_infraestructura(exc) is infraestructura
+def test_clasificacion_de_fallos(exc, se_reintenta):
+    assert es_fallo_transitorio_o_sistemico(exc) is se_reintenta
 
 
 def test_clasificacion_de_fallos_de_redis():
     redis_exc = pytest.importorskip("redis.exceptions")
     # No heredan del ConnectionError de Python: hay que nombrarlas.
-    assert es_fallo_de_infraestructura(redis_exc.ConnectionError("Error 111 connecting"))
-    assert es_fallo_de_infraestructura(redis_exc.TimeoutError("Timeout reading from socket"))
-    assert es_fallo_de_infraestructura(redis_exc.BusyLoadingError("Redis is loading"))
-    assert not es_fallo_de_infraestructura(redis_exc.ResponseError("WRONGTYPE Operation"))
+    assert es_fallo_transitorio_o_sistemico(redis_exc.ConnectionError("Error 111 connecting"))
+    assert es_fallo_transitorio_o_sistemico(redis_exc.TimeoutError("Timeout reading from socket"))
+    assert es_fallo_transitorio_o_sistemico(redis_exc.BusyLoadingError("Redis is loading"))
+    assert not es_fallo_transitorio_o_sistemico(redis_exc.ResponseError("WRONGTYPE Operation"))
 
 
 def test_clasificacion_de_fallos_de_kafka():
     kafka = pytest.importorskip("confluent_kafka")
     error, exception = kafka.KafkaError, kafka.KafkaException
-    assert es_fallo_de_infraestructura(exception(error(error._TRANSPORT, retriable=True)))
+    assert es_fallo_transitorio_o_sistemico(exception(error(error._TRANSPORT, retriable=True)))
     # produce() da el error fatal del productor con el codigo y sin la marca fatal()
-    assert es_fallo_de_infraestructura(exception(error(error._FATAL)))
-    assert not es_fallo_de_infraestructura(exception(error(error.MSG_SIZE_TOO_LARGE)))
+    assert es_fallo_transitorio_o_sistemico(exception(error(error._FATAL)))
+    assert not es_fallo_transitorio_o_sistemico(exception(error(error.MSG_SIZE_TOO_LARGE)))
 
 
 def test_fallo_permanente_se_descarta_y_sigue_con_el_siguiente(detector, caplog):
@@ -317,15 +322,16 @@ def test_dataerror_es_fallo_permanente_y_no_vuelca_los_parametros(detector, capl
     assert "TARJETA-SECRETA" not in caplog.text
 
 
-def test_operationalerror_es_infraestructura_se_reintenta_y_se_relanza(detector):
+@pytest.mark.parametrize("cls", [sa_exc.OperationalError, sa_exc.ProgrammingError],
+                         ids=["bd-caida", "esquema-sin-migrar"])
+def test_fallo_transitorio_o_sistemico_de_la_bd_se_reintenta_y_se_relanza(detector, cls):
     det, bus = detector
-    det.feature_store = _FlakyStore(det.feature_store, failures=99,
-                                    exc=_dbapi(sa_exc.OperationalError))
+    det.feature_store = _FlakyStore(det.feature_store, failures=99, exc=_dbapi(cls))
     bus.publish(det.settings.transactions_topic, _tx_payload())
     bus.publish(det.settings.transactions_topic,
                 _tx_payload("22222222-2222-2222-2222-222222222222"))
     sleeps = []
-    with pytest.raises(sa_exc.OperationalError):
+    with pytest.raises(cls):
         det.run_forever(retry_delays=(1, 2), sleep=sleeps.append)
     assert sleeps == [1, 2]
     assert bus.pending(det.settings.transactions_topic) == 1

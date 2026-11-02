@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from sqlalchemy import exc as sa_exc
 
 from fraud.bus import KafkaBus, KafkaException
 
@@ -179,18 +180,28 @@ def test_un_fallo_permanente_guarda_el_offset_y_sigue_con_el_siguiente(detector)
     stream.close()
 
 
-def test_un_fallo_de_infraestructura_persistente_no_guarda_el_offset(detector):
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionError("redis caido"),
+        # Esquema sin migrar: no es transitorio, pero para el detector igual.
+        sa_exc.ProgrammingError("INSERT INTO alerts (score) VALUES (%(score)s)", {},
+                                Exception('column "score" of relation "alerts" does not exist')),
+    ],
+    ids=["infraestructura", "esquema-sin-migrar"],
+)
+def test_un_fallo_transitorio_o_sistemico_persistente_no_guarda_el_offset(detector, exc):
     det, _ = detector
     consumer = _FakeConsumer([_msg(1), _msg(2)])
     det.bus = bus = _bus_con(consumer)
 
     def process(payload):
-        raise ConnectionError("redis caido")
+        raise exc
 
     det.process = process
     stream = bus.consume("transactions")
     sleeps = []
-    with pytest.raises(ConnectionError):
+    with pytest.raises(type(exc)):
         det._handle(next(stream), (1, 2), sleeps.append)
     stream.close()  # lo que ocurre al terminar el proceso
     assert sleeps == [1, 2]
