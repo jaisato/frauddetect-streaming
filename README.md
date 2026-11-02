@@ -65,6 +65,7 @@ Sin Docker (backends en memoria): `make install && make run`.
 | `FRAUD_FEATURE_STORE_BACKEND` | `memory` | `memory` \| `redis` |
 | `FRAUD_DATABASE_URL` | `sqlite:///./data/fraud.db` | PostgreSQL en Docker |
 | `FRAUD_ALERT_THRESHOLD` | `0.80` | Umbral de alerta (trade-off precisión/recall) |
+| `FRAUD_DLQ_TOPIC` | *(vacía)* | Tópico dead-letter para los mensajes que el detector descarta (inválidos o con un fallo permanente). Vacía = solo se descartan |
 | `FRAUD_SIMULATOR_RATE_TPS` | `5.0` | Ritmo del simulador |
 
 ## ✅ Tests automatizados
@@ -73,7 +74,7 @@ Sin Docker (backends en memoria): `make install && make run`.
 make install && make test
 ```
 
-Cobertura: simulador (reproducibilidad, proporción de fraude, orden temporal), feature store (ventana de 1 h, primera transacción, país inusual, vector canónico, razones), modelo (**gate de calidad: AUC > 0.90 y AP > 0.5**, `ensure_model` idempotente) y **detector end-to-end con bus en memoria**: el tráfico normal produce < 10 % de alertas, un episodio de fraude inyectado dispara alerta con persistencia y razones, idempotencia por `tx_id`, tolerancia a campos extra. API completa incluida. Sin Kafka/Redis/Postgres en tests: suite en ~1 s.
+Cobertura: simulador (reproducibilidad, proporción de fraude, orden temporal), feature store (ventana de 1 h, primera transacción, país inusual, vector canónico, razones), modelo (**gate de calidad: AUC > 0.90 y AP > 0.5**, `ensure_model` idempotente) y **detector end-to-end con bus en memoria**: el tráfico normal produce < 10 % de alertas, un episodio de fraude inyectado dispara alerta con persistencia y razones, idempotencia por `tx_id`, tolerancia a campos extra, clasificación de fallos (infraestructura frente a permanentes) y dead-letter. API completa incluida. Sin Kafka/Redis/Postgres en tests: suite en ~1 s.
 
 ## 🔁 CI/CD (GitHub Actions)
 
@@ -89,7 +90,7 @@ Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Re
 - ***Ports & adapters* en serio**: `MessageBus` y `FeatureStore` son protocolos; los tests ejercitan el detector real de punta a punta en memoria. Cambiar Kafka por RabbitMQ o Redis Streams es un adaptador nuevo, no un rediseño.
 - **Mismas features en train y serve**: la matriz de entrenamiento se genera atravesando el feature store online → elimina la principal causa de degradación de modelos de fraude en producción.
 - **Alertas explicadas**: el analista recibe *por qué* (reglas legibles) además del score — requisito habitual de cumplimiento en banca.
-- **Idempotencia por `tx_id`** y consumidor que nunca muere por un mensaje corrupto (log + descarte).
+- **Idempotencia por `tx_id`** y fallos clasificados: un mensaje inválido o con un fallo permanente se registra y se descarta (o va al dead-letter) sin parar la partición; un fallo de infraestructura se reintenta y, si persiste, reinicia el detector sin confirmar el offset. Detalle en [Fallos al procesar un mensaje](#fallos-al-procesar-un-mensaje).
 
 ## 🗺️ Posibles extensiones
 
@@ -98,6 +99,20 @@ Dashboard Grafana sobre Postgres, reglas duras pre-modelo (listas negras), reent
 ---
 *Proyecto de portfolio orientado a **ML Engineer / Data Engineer (streaming)** en fintech y banca. Licencia MIT.*
 
+
+### Fallos al procesar un mensaje
+
+El detector clasifica cada excepción con `es_fallo_de_infraestructura` (`fraud/detector.py`):
+
+| Tipo | Ejemplos | Qué hace |
+|---|---|---|
+| Mensaje inválido | `ValidationError`, un JSON que no es objeto | Log sin valores y descarte; el offset se guarda. |
+| Infraestructura (transitorio) | Conexión o timeout de Redis (`redis.ConnectionError`, `redis.TimeoutError`); `OperationalError`, `InterfaceError`, `DisconnectionError` y `TimeoutError` (pool) de SQLAlchemy, o una desconexión que SQLAlchemy detecta; `KafkaException` reintentable o fatal; `BufferError` (cola del productor llena); `ConnectionError`, `TimeoutError` y errores de red o DNS. | Reintentos a 1, 2 y 4 s. Si persiste, se relanza sin guardar el offset y Compose reinicia el detector; Kafka reentrega el mensaje y el procesado es idempotente por `tx_id`. |
+| Fallo permanente | Cualquier otra: un bug ante un payload no previsto, el estado corrupto de una tarjeta en Redis, un `DataError` de la BD. | Log de error con el tipo, el `tx_id` y el punto del código (sin el mensaje de la excepción, que puede llevar datos de la tarjeta) y el total de descartes desde el arranque; se descarta, se guarda el offset y se sigue con el siguiente mensaje. |
+
+Antes todo lo que no era de validación se trataba como infraestructura: un fallo determinista de un mensaje reiniciaba el detector en bucle y paraba la partición. Un error que afecta a todos los mensajes sin ser transitorio (por ejemplo un `ProgrammingError` porque el esquema de la BD no está migrado) cuenta como permanente: los mensajes que lo provocan se descartan, así que conviene activar el dead-letter para poder reprocesarlos.
+
+Con `FRAUD_DLQ_TOPIC` definido, cada mensaje descartado (inválido o permanente) se publica en ese tópico como `{"source_topic", "reason": "invalid" | "permanent", "error_type", "errors" (solo inválidos), "payload"}`, con el payload original. Si el dead-letter no está disponible (fallo de infraestructura al publicar), el mensaje no se confirma y se reentrega tras el reinicio. Los mensajes que no son JSON los descarta antes el bus y no llegan al dead-letter. Los Kafka de los dos compose tienen activa la auto-creación de tópicos; en otro clúster crea el tópico antes.
 
 ### Actualizaciones concurrentes
 

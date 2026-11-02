@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     kafka_group_id: str = "fraud-detector"
     transactions_topic: str = "transactions"
     alerts_topic: str = "fraud-alerts"
+    # Topico dead-letter: el detector publica ahi, con el motivo, cada mensaje que
+    # descarta (invalido o con un fallo permanente). Vacio = solo se descarta.
+    dlq_topic: str = ""
 
     # Feature store online: "memory" | "redis"
     feature_store_backend: str = "memory"

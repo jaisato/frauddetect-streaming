@@ -39,6 +39,7 @@ services:
       FRAUD_DATABASE_URL: postgresql+psycopg://fraud:${POSTGRES_PASSWORD:?definir}@postgres:5432/fraud
       FRAUD_MODEL_DIR: /models
       FRAUD_ALERT_THRESHOLD: ${FRAUD_ALERT_THRESHOLD:-0.80}
+      FRAUD_DLQ_TOPIC: ${FRAUD_DLQ_TOPIC:-}
     volumes:
       - models:/models
 
