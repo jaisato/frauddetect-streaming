@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from sqlalchemy import exc as sa_exc
 
 from fraud.bus import KafkaBus, KafkaException
 
@@ -157,3 +158,51 @@ def test_si_falla_el_cierre_del_consumidor_se_vacia_igualmente_la_cola_del_produ
         stream.close()
     assert consumer.closed
     assert producer.flushes and producer.produced == [("fraud-alerts", {"tx_id": "t1"})]
+
+
+def test_un_fallo_permanente_guarda_el_offset_y_sigue_con_el_siguiente(detector):
+    det, _ = detector
+    primero, segundo = _msg(1), _msg(2)
+    consumer = _FakeConsumer([primero, segundo])
+    det.bus = bus = _bus_con(consumer)
+
+    def process(payload):
+        if payload == {"n": 1}:
+            raise KeyError("estado corrupto")  # falla igual en cada intento
+
+    det.process = process
+    stream = bus.consume("transactions")
+    sleeps = []
+    det._handle(next(stream), (1, 2, 4), sleeps.append)  # no relanza ni reintenta
+    assert sleeps == []
+    assert next(stream) == {"n": 2}
+    assert consumer.stored == [primero]
+    stream.close()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionError("redis caido"),
+        # Esquema sin migrar: no es transitorio, pero para el detector igual.
+        sa_exc.ProgrammingError("INSERT INTO alerts (score) VALUES (%(score)s)", {},
+                                Exception('column "score" of relation "alerts" does not exist')),
+    ],
+    ids=["infraestructura", "esquema-sin-migrar"],
+)
+def test_un_fallo_transitorio_o_sistemico_persistente_no_guarda_el_offset(detector, exc):
+    det, _ = detector
+    consumer = _FakeConsumer([_msg(1), _msg(2)])
+    det.bus = bus = _bus_con(consumer)
+
+    def process(payload):
+        raise exc
+
+    det.process = process
+    stream = bus.consume("transactions")
+    sleeps = []
+    with pytest.raises(type(exc)):
+        det._handle(next(stream), (1, 2), sleeps.append)
+    stream.close()  # lo que ocurre al terminar el proceso
+    assert sleeps == [1, 2]
+    assert consumer.stored == [] and consumer.closed

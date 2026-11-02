@@ -1,6 +1,13 @@
+import errno
 import random
+import socket
 import uuid
 
+import pytest
+from sqlalchemy import exc as sa_exc
+
+from fraud.bus import InMemoryBus
+from fraud.detector import es_fallo_transitorio_o_sistemico
 from fraud.simulator import BASE_TS, CustomerProfile, _fraud_episode, _normal_tx
 
 
@@ -145,15 +152,16 @@ def _tx_payload(tx_id="11111111-1111-1111-1111-111111111111"):
 
 
 class _FlakyStore:
-    """Feature store que falla `failures` veces (p. ej. Redis caido) y luego funciona."""
+    """Feature store que falla `failures` veces (por defecto, Redis caido) y luego funciona."""
 
-    def __init__(self, inner, failures):
+    def __init__(self, inner, failures, exc=None):
         self.inner, self.failures, self.calls = inner, failures, 0
+        self.exc = exc
 
     def update_and_get(self, tx):
         self.calls += 1
         if self.calls <= self.failures:
-            raise ConnectionError("redis caido")
+            raise self.exc or ConnectionError("redis caido")
         return self.inner.update_and_get(tx)
 
 
@@ -209,3 +217,177 @@ def test_el_tx_id_sin_validar_se_registra_acotado_y_sin_saltos_de_linea(detector
     assert bus.pending(det.settings.transactions_topic) == 0
     assert "ab\ncd" not in caplog.text
     assert "'ab\\ncd" + "x" * 31 + "'" in caplog.text
+
+
+class _StoreEnvenenado:
+    """Feature store que falla siempre con `exc` para un tx_id: un fallo permanente."""
+
+    def __init__(self, inner, tx_id, exc):
+        self.inner, self.tx_id, self.exc, self.calls = inner, tx_id, exc, 0
+
+    def update_and_get(self, tx):
+        self.calls += 1
+        if tx.tx_id == self.tx_id:
+            raise self.exc
+        return self.inner.update_and_get(tx)
+
+
+def _dbapi(cls, **kwargs):
+    # Como las crea SQLAlchemy: sentencia, parametros (con datos de la tarjeta) y el
+    # error original del driver.
+    return cls("INSERT INTO alerts (card_id) VALUES (%(card_id)s)",
+               {"card_id": "TARJETA-SECRETA"}, Exception("fallo del driver"), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("exc", "se_reintenta"),
+    [
+        # Transitorios: BD caida o desconectada, pool agotado, red, cola llena.
+        (_dbapi(sa_exc.OperationalError), True),
+        (_dbapi(sa_exc.InterfaceError), True),
+        (sa_exc.DisconnectionError("conexion perdida"), True),
+        (sa_exc.TimeoutError("QueuePool limit reached"), True),
+        (_dbapi(sa_exc.InternalError, connection_invalidated=True), True),
+        (BufferError("Local: Queue full"), True),
+        (ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"), True),
+        (TimeoutError("timed out"), True),
+        (socket.gaierror(socket.EAI_NONAME, "Name or service not known"), True),
+        (OSError(errno.ENETUNREACH, "Network is unreachable"), True),
+        # Sistemicos: esquema de la BD sin migrar, falla para todos los mensajes.
+        (_dbapi(sa_exc.ProgrammingError), True),
+        (sa_exc.NoSuchTableError("alerts"), True),
+        (sa_exc.NoSuchColumnError("score"), True),
+        # Permanentes: propios del mensaje.
+        (_dbapi(sa_exc.DataError), False),
+        (FileNotFoundError(errno.ENOENT, "No such file or directory"), False),
+        (KeyError("recent"), False),
+        (ValueError("estado corrupto"), False),
+        (TypeError("unsupported operand"), False),
+    ],
+    ids=lambda v: type(v).__name__ if isinstance(v, BaseException) else None,
+)
+def test_clasificacion_de_fallos(exc, se_reintenta):
+    assert es_fallo_transitorio_o_sistemico(exc) is se_reintenta
+
+
+def test_clasificacion_de_fallos_de_redis():
+    redis_exc = pytest.importorskip("redis.exceptions")
+    # No heredan del ConnectionError de Python: hay que nombrarlas.
+    assert es_fallo_transitorio_o_sistemico(redis_exc.ConnectionError("Error 111 connecting"))
+    assert es_fallo_transitorio_o_sistemico(redis_exc.TimeoutError("Timeout reading from socket"))
+    assert es_fallo_transitorio_o_sistemico(redis_exc.BusyLoadingError("Redis is loading"))
+    assert not es_fallo_transitorio_o_sistemico(redis_exc.ResponseError("WRONGTYPE Operation"))
+
+
+def test_clasificacion_de_fallos_de_kafka():
+    kafka = pytest.importorskip("confluent_kafka")
+    error, exception = kafka.KafkaError, kafka.KafkaException
+    assert es_fallo_transitorio_o_sistemico(exception(error(error._TRANSPORT, retriable=True)))
+    # produce() da el error fatal del productor con el codigo y sin la marca fatal()
+    assert es_fallo_transitorio_o_sistemico(exception(error(error._FATAL)))
+    assert not es_fallo_transitorio_o_sistemico(exception(error(error.MSG_SIZE_TOO_LARGE)))
+
+
+def test_fallo_permanente_se_descarta_y_sigue_con_el_siguiente(detector, caplog):
+    det, bus = detector
+    # Estado corrupto de la tarjeta: fallaria igual en cada reintento y reinicio.
+    det.feature_store = _StoreEnvenenado(det.feature_store, _tx_payload()["tx_id"],
+                                         KeyError("recent"))
+    bus.publish(det.settings.transactions_topic, _tx_payload())
+    bus.publish(det.settings.transactions_topic,
+                _tx_payload("22222222-2222-2222-2222-222222222222"))
+    sleeps = []
+    with caplog.at_level("ERROR"):
+        det.run_forever(sleep=sleeps.append)  # no relanza
+    assert sleeps == []
+    assert det.feature_store.calls == 2  # el siguiente mensaje se proceso
+    assert bus.pending(det.settings.transactions_topic) == 0
+    assert det.descartados["permanent"] == 1
+    assert "Fallo permanente" in caplog.text and "KeyError" in caplog.text
+    assert "tx_id='11111111-1111-1111-1111-111111111111'" in caplog.text
+    assert "detector.py:" in caplog.text  # donde fallo, sin el mensaje de la excepcion
+
+
+def test_dataerror_es_fallo_permanente_y_no_vuelca_los_parametros(detector, caplog):
+    det, bus = detector
+    det.feature_store = _StoreEnvenenado(det.feature_store, _tx_payload()["tx_id"],
+                                         _dbapi(sa_exc.DataError))
+    bus.publish(det.settings.transactions_topic, _tx_payload())
+    sleeps = []
+    with caplog.at_level("ERROR"):
+        det.run_forever(sleep=sleeps.append)
+    assert sleeps == []
+    assert det.descartados["permanent"] == 1
+    assert "DataError" in caplog.text
+    assert "TARJETA-SECRETA" not in caplog.text
+
+
+@pytest.mark.parametrize("cls", [sa_exc.OperationalError, sa_exc.ProgrammingError],
+                         ids=["bd-caida", "esquema-sin-migrar"])
+def test_fallo_transitorio_o_sistemico_de_la_bd_se_reintenta_y_se_relanza(detector, cls):
+    det, bus = detector
+    det.feature_store = _FlakyStore(det.feature_store, failures=99, exc=_dbapi(cls))
+    bus.publish(det.settings.transactions_topic, _tx_payload())
+    bus.publish(det.settings.transactions_topic,
+                _tx_payload("22222222-2222-2222-2222-222222222222"))
+    sleeps = []
+    with pytest.raises(cls):
+        det.run_forever(retry_delays=(1, 2), sleep=sleeps.append)
+    assert sleeps == [1, 2]
+    assert bus.pending(det.settings.transactions_topic) == 1
+    assert not det.descartados
+
+
+def test_con_dlq_los_mensajes_descartados_se_publican_con_su_motivo(detector):
+    det, bus = detector
+    det.settings = det.settings.model_copy(update={"dlq_topic": "transactions-dlq"})
+    det.feature_store = _StoreEnvenenado(det.feature_store, _tx_payload()["tx_id"],
+                                         KeyError("recent"))
+    permanente = _tx_payload()
+    invalido = _tx_payload("22222222-2222-2222-2222-222222222222") | {"amount": -5}
+    for payload in (permanente, invalido, _tx_payload("33333333-3333-3333-3333-333333333333")):
+        bus.publish(det.settings.transactions_topic, payload)
+    det.run_forever(sleep=lambda s: None)
+    dlq = list(bus.consume("transactions-dlq"))
+    assert [m["reason"] for m in dlq] == ["permanent", "invalid"]
+    assert dlq[0]["error_type"] == "KeyError" and dlq[0]["payload"] == permanente
+    assert dlq[0]["source_topic"] == det.settings.transactions_topic
+    assert dlq[1]["error_type"] == "ValidationError"
+    assert "amount:greater_than" in dlq[1]["errors"]
+    assert bus.pending(det.settings.transactions_topic) == 0
+
+
+class _BusConDlqRota(InMemoryBus):
+    def __init__(self, exc):
+        super().__init__()
+        self.exc = exc
+
+    def publish(self, topic, message):
+        if topic == "transactions-dlq":
+            raise self.exc
+        super().publish(topic, message)
+
+
+@pytest.mark.parametrize(
+    ("exc", "relanza"),
+    [(BufferError("Local: Queue full"), True), (ValueError("rechazado"), False)],
+    ids=["dlq-caida", "dlq-rechaza"],
+)
+def test_si_no_se_puede_publicar_en_la_dlq(detector, exc, relanza):
+    det, _ = detector
+    det.bus = bus = _BusConDlqRota(exc)
+    det.settings = det.settings.model_copy(update={"dlq_topic": "transactions-dlq"})
+    det.feature_store = _StoreEnvenenado(det.feature_store, _tx_payload()["tx_id"],
+                                         KeyError("recent"))
+    bus.publish(det.settings.transactions_topic, _tx_payload())
+    bus.publish(det.settings.transactions_topic,
+                _tx_payload("22222222-2222-2222-2222-222222222222"))
+    if relanza:
+        # DLQ no disponible: no se pierde el mensaje, se relanza sin confirmarlo.
+        with pytest.raises(BufferError):
+            det.run_forever(sleep=lambda s: None)
+        assert bus.pending(det.settings.transactions_topic) == 1
+    else:
+        det.run_forever(sleep=lambda s: None)
+        assert bus.pending(det.settings.transactions_topic) == 0
+    assert det.descartados["permanent"] == 1
