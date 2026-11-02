@@ -1,9 +1,11 @@
 import json
+import time
 
 import pytest
 from sqlalchemy import exc as sa_exc
 
-from fraud.bus import KafkaBus, KafkaException
+from fraud.bus import DeliveryError, KafkaBus, KafkaException
+from tests import errores_redis
 
 
 class _Msg:
@@ -51,21 +53,43 @@ class _FakeConsumer:
             raise KafkaException("Local: Broker transport failure")
 
 
+class _FakeKafkaMsg:
+    def __init__(self, topic):
+        self._topic = topic
+
+    def topic(self):
+        return self._topic
+
+
 class _FakeProducer:
-    def __init__(self, buffer_lleno=0, pendientes_al_cerrar=0):
+    """`entrega`: "ok" (Kafka la confirma en el siguiente poll), "fallo" (informa de
+    un error) o "nunca" (el informe no llega)."""
+
+    def __init__(self, buffer_lleno=0, pendientes_al_cerrar=0, entrega="ok"):
         self.produced = []
         self.flushes = []
         self._buffer_lleno = buffer_lleno
         self._pendientes = pendientes_al_cerrar
+        self._entrega = entrega
+        self._informes = []
 
     def produce(self, topic, value, on_delivery=None):
         if self._buffer_lleno:
             self._buffer_lleno -= 1
             raise BufferError("Local: Queue full")
         self.produced.append((topic, json.loads(value)))
+        if on_delivery is not None:
+            self._informes.append((topic, on_delivery))
 
     def poll(self, timeout):
-        return 0
+        if self._entrega == "nunca":
+            time.sleep(min(timeout, 0.01))
+            return 0
+        informes, self._informes = self._informes, []
+        err = None if self._entrega == "ok" else "KafkaError{code=_MSG_TIMED_OUT}"
+        for topic, on_delivery in informes:
+            on_delivery(err, _FakeKafkaMsg(topic))
+        return len(informes)
 
     def flush(self, timeout):
         self.flushes.append(timeout)
@@ -206,3 +230,78 @@ def test_un_fallo_transitorio_o_sistemico_persistente_no_guarda_el_offset(detect
     stream.close()  # lo que ocurre al terminar el proceso
     assert sleeps == [1, 2]
     assert consumer.stored == [] and consumer.closed
+
+
+def test_publish_and_wait_vuelve_cuando_kafka_confirma_la_entrega():
+    producer = _FakeProducer()
+    bus = _bus_con(_FakeConsumer([]), producer)
+    bus.publish_and_wait("transactions-dlq", {"tx_id": "t1"}, timeout=0.05)
+    assert producer.produced == [("transactions-dlq", {"tx_id": "t1"})]
+
+
+@pytest.mark.parametrize("entrega", ["fallo", "nunca"])
+def test_publish_and_wait_lanza_si_la_entrega_falla_o_no_se_confirma(entrega):
+    bus = _bus_con(_FakeConsumer([]), _FakeProducer(entrega=entrega))
+    with pytest.raises(DeliveryError):
+        bus.publish_and_wait("transactions-dlq", {"tx_id": "t1"}, timeout=0.05)
+
+
+@pytest.mark.parametrize(
+    ("entrega", "guarda_offset"), [("ok", True), ("fallo", False), ("nunca", False)]
+)
+def test_el_offset_solo_se_guarda_si_kafka_confirma_la_entrega_en_la_dlq(
+    detector, monkeypatch, entrega, guarda_offset
+):
+    monkeypatch.setattr("fraud.detector.DLQ_DELIVERY_TIMEOUT_SECONDS", 0.05)
+    det, _ = detector
+    det.settings = det.settings.model_copy(update={"dlq_topic": "transactions-dlq"})
+    primero = _msg(1)
+    consumer = _FakeConsumer([primero, _msg(2)])
+    producer = _FakeProducer(entrega=entrega)
+    det.bus = bus = _bus_con(consumer, producer)
+
+    def process(payload):
+        raise KeyError("estado corrupto")  # fallo permanente: va al dead-letter
+
+    det.process = process
+    stream = bus.consume("transactions")
+    if guarda_offset:
+        det._handle(next(stream), (1, 2), lambda s: None)
+        assert next(stream) == {"n": 2}
+        assert consumer.stored == [primero]
+    else:
+        # Entrega fallida o sin confirmar: transitorio, se relanza sin guardar offset.
+        with pytest.raises(DeliveryError):
+            det._handle(next(stream), (1, 2), lambda s: None)
+        assert consumer.stored == []
+    assert producer.produced[0][0] == "transactions-dlq"
+    stream.close()
+
+
+@pytest.mark.parametrize(
+    "linea", errores_redis.RECHAZAN_ESCRITURAS + errores_redis.ERRORES_DE_DATOS,
+    ids=errores_redis.codigo,
+)
+def test_un_error_de_redis_solo_guarda_el_offset_si_es_de_datos(detector, linea):
+    # Como en RedisFeatureStore: la escritura va dentro de MULTI/EXEC.
+    exc = errores_redis.error_redis(linea, en_pipeline=True)
+    det, _ = detector
+    primero = _msg(1)
+    consumer = _FakeConsumer([primero, _msg(2)])
+    det.bus = bus = _bus_con(consumer)
+
+    def process(payload):
+        raise exc
+
+    det.process = process
+    stream = bus.consume("transactions")
+    sleeps = []
+    if linea in errores_redis.RECHAZAN_ESCRITURAS:
+        with pytest.raises(type(exc)):
+            det._handle(next(stream), (1, 2), sleeps.append)
+        assert sleeps == [1, 2] and consumer.stored == []
+    else:
+        det._handle(next(stream), (1, 2), sleeps.append)
+        assert next(stream) == {"n": 2}
+        assert sleeps == [] and consumer.stored == [primero]
+    stream.close()

@@ -9,6 +9,7 @@ from sqlalchemy import exc as sa_exc
 from fraud.bus import InMemoryBus
 from fraud.detector import es_fallo_transitorio_o_sistemico
 from fraud.simulator import BASE_TS, CustomerProfile, _fraud_episode, _normal_tx
+from tests import errores_redis
 
 
 def _payload(tx, label=0):
@@ -277,6 +278,22 @@ def test_clasificacion_de_fallos_de_redis():
     assert es_fallo_transitorio_o_sistemico(redis_exc.TimeoutError("Timeout reading from socket"))
     assert es_fallo_transitorio_o_sistemico(redis_exc.BusyLoadingError("Redis is loading"))
     assert not es_fallo_transitorio_o_sistemico(redis_exc.ResponseError("WRONGTYPE Operation"))
+
+
+@pytest.mark.parametrize("modo", ["directo", "pipeline", "cluster"])
+@pytest.mark.parametrize("linea", errores_redis.RECHAZAN_ESCRITURAS, ids=errores_redis.codigo)
+def test_redis_que_rechaza_las_escrituras_es_fallo_sistemico(linea, modo):
+    exc = errores_redis.error_redis(linea, cluster=modo == "cluster",
+                                    en_pipeline=modo == "pipeline")
+    assert es_fallo_transitorio_o_sistemico(exc)
+
+
+@pytest.mark.parametrize("modo", ["directo", "pipeline", "cluster"])
+@pytest.mark.parametrize("linea", errores_redis.ERRORES_DE_DATOS, ids=errores_redis.codigo)
+def test_un_error_de_datos_de_redis_es_permanente(linea, modo):
+    exc = errores_redis.error_redis(linea, cluster=modo == "cluster",
+                                    en_pipeline=modo == "pipeline")
+    assert not es_fallo_transitorio_o_sistemico(exc)
 
 
 def test_clasificacion_de_fallos_de_kafka():

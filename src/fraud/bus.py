@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Iterator
 from typing import Any, Protocol
@@ -19,8 +20,16 @@ except ImportError:  # pragma: no cover - entornos sin confluent-kafka (tests, b
 logger = logging.getLogger(__name__)
 
 
+class DeliveryError(Exception):
+    """Kafka no confirmo la entrega de un mensaje: fallo o vencio el plazo de espera."""
+
+
 class MessageBus(Protocol):
     def publish(self, topic: str, message: dict[str, Any]) -> None: ...
+
+    def publish_and_wait(
+        self, topic: str, message: dict[str, Any], timeout: float = 10.0
+    ) -> None: ...
 
     def consume(self, topic: str) -> Iterator[dict[str, Any]]: ...
 
@@ -33,6 +42,12 @@ class InMemoryBus:
 
     def publish(self, topic: str, message: dict[str, Any]) -> None:
         self._topics[topic].append(message)
+
+    def publish_and_wait(
+        self, topic: str, message: dict[str, Any], timeout: float = 10.0
+    ) -> None:
+        # En memoria la entrega es inmediata.
+        self.publish(topic, message)
 
     def consume(self, topic: str) -> Iterator[dict[str, Any]]:
         while self._topics[topic]:
@@ -62,15 +77,42 @@ class KafkaBus:
         self._consumer_cls = Consumer
 
     def publish(self, topic: str, message: dict[str, Any]) -> None:
-        value = json.dumps(message).encode("utf-8")
+        self._produce(topic, json.dumps(message).encode("utf-8"), _informar_entrega)
+        self._producer.poll(0)
+
+    def publish_and_wait(
+        self, topic: str, message: dict[str, Any], timeout: float = 10.0
+    ) -> None:
+        """Publica y espera el informe de entrega de Kafka, como mucho `timeout` s.
+
+        Para lo que no puede perderse una vez guardado el offset del mensaje de
+        origen (el dead-letter): lanza DeliveryError si la entrega falla o no se
+        confirma a tiempo.
+        """
+        informes: list[Any] = []
+
+        def al_entregar(err: Any, msg: Any) -> None:
+            _informar_entrega(err, msg)
+            informes.append(err)
+
+        self._produce(topic, json.dumps(message).encode("utf-8"), al_entregar)
+        limite = time.monotonic() + timeout
+        while not informes:
+            restante = limite - time.monotonic()
+            if restante <= 0:
+                raise DeliveryError(f"Kafka no confirmo la entrega en {topic} en {timeout:g} s")
+            self._producer.poll(min(restante, 0.5))
+        if informes[0] is not None:
+            raise DeliveryError(f"Kafka no pudo entregar el mensaje en {topic}: {informes[0]}")
+
+    def _produce(self, topic: str, value: bytes, on_delivery: Any) -> None:
         try:
-            self._producer.produce(topic, value, on_delivery=_informar_entrega)
+            self._producer.produce(topic, value, on_delivery=on_delivery)
         except BufferError:
             # Cola local del productor llena: se atienden entregas pendientes y se
             # reintenta una vez en lugar de propagar el error al detector.
             self._producer.poll(1.0)
-            self._producer.produce(topic, value, on_delivery=_informar_entrega)
-        self._producer.poll(0)
+            self._producer.produce(topic, value, on_delivery=on_delivery)
 
     def flush(self, timeout: float = 10.0) -> None:
         """Entrega lo que quede en la cola del productor (alertas ya persistidas)."""
