@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     outbox_sweep_interval_seconds: float = Field(default=5.0, gt=0)
     outbox_batch_size: int = Field(default=100, ge=1)
     outbox_publish_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # POST /score encola sus alertas en el outbox, en la misma transaccion que la
+    # alerta, y las publica el relay del detector (la API no conecta con Kafka).
+    # False: se guardan sin publicar, salvo que su transaccion llegue por Kafka.
+    score_api_publica_alertas: bool = True
 
     # Feature store online: "memory" | "redis"
     feature_store_backend: str = "memory"

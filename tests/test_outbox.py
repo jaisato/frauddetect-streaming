@@ -349,13 +349,44 @@ def test_una_reentrega_con_kafka_caido_no_duplica_y_la_fila_sale_al_volver(det):
     assert det.bus.publicadas() == _tx_ids(1)
 
 
-def test_una_alerta_de_post_score_se_publica_si_su_transaccion_llega_por_kafka(det):
-    """POST /score guarda la alerta sin fila (no publica); el stream no debe perderla."""
-    api = FraudDetector(model=det.model, feature_store=det.feature_store, bus=InMemoryBus(),
-                        session_factory=det.session_factory, settings=det.settings,
-                        publicar_alertas=False)
+def _api(det, **kwargs):
+    """Como el detector embebido de POST /score: encola (por defecto), nunca publica."""
+    return FraudDetector(model=det.model, feature_store=det.feature_store, bus=_Kafka(),
+                         session_factory=det.session_factory, settings=det.settings,
+                         publicar_alertas=False, **kwargs)
+
+
+def test_una_alerta_de_post_score_queda_pendiente_y_la_publica_el_relay_del_detector(det):
+    api = _api(det)
     api.process(_tx(1))
+    # La fila se escribe con la alerta, pero la API ni la intenta publicar: no tiene relay.
+    (fila,) = _filas(det)
+    assert _n_alertas(det) == 1 and fila.published_at is None and fila.attempts == 0
+    assert api.outbox is None and api.bus.intentos == []
+
+    det._barrer_outbox()  # un barrido del detector: al arrancar, tras un mensaje u ocioso
+    assert det.bus.publicadas() == _tx_ids(1)
+    (fila,) = _filas(det)
+    assert fila.published_at is not None and fila.message_key == _tx(1)["card_id"]
+    with det.session_factory() as session:
+        assert fila.payload["alert_id"] == session.scalars(select(Alert)).one().id
+
+
+def test_si_la_transaccion_de_post_score_llega_despues_por_kafka_no_se_duplica(det):
+    _api(det).process(_tx(1))
+    det.process(_tx(1))  # la misma transaccion, ahora consumida de Kafka
+    assert _n_alertas(det) == 1 and len(_filas(det)) == 1
+    assert det.bus.publicadas() == _tx_ids(1)  # la fila de la API, una sola vez
+    det.process(_tx(1))  # otra reentrega: ni otra fila ni otra publicacion
+    assert len(_filas(det)) == 1 and len(det.bus.intentos) == 1
+
+
+def test_con_post_score_sin_publicar_la_alerta_sale_si_su_transaccion_llega_por_kafka(det):
+    """FRAUD_SCORE_API_PUBLICA_ALERTAS=false: sin fila; el stream no debe perderla."""
+    _api(det, encolar_alertas=False).process(_tx(1))
     assert _n_alertas(det) == 1 and _filas(det) == []
+    det._barrer_outbox()
+    assert det.bus.publicadas() == []
 
     det.process(_tx(1))  # la misma transaccion, ahora consumida de Kafka
     (fila,) = _filas(det)
@@ -366,6 +397,44 @@ def test_una_alerta_de_post_score_se_publica_si_su_transaccion_llega_por_kafka(d
     assert det.bus.publicadas() == _tx_ids(1)
     det.process(_tx(1))  # otra reentrega: ni otra fila ni otra publicacion
     assert len(_filas(det)) == 1 and len(det.bus.intentos) == 1
+
+
+def test_una_alerta_sin_fila_guardada_entre_la_consulta_y_el_commit_recibe_la_suya(
+    det, caplog
+):
+    """POST /score sin publicar guarda la alerta justo despues de que el detector mire."""
+    api = _api(det, encolar_alertas=False)
+    original = det.session_factory
+    carrera = [True]
+
+    def con_carrera():
+        session = original()
+        query = session.query
+
+        def query_en_carrera(*entidades, **kwargs):
+            if carrera[0] and entidades == (Alert,):
+                carrera[0] = False
+                api.process(_tx(1))
+                return type("Q", (), {"filter_by": lambda self, **kw: self,
+                                      "first": lambda self: None})()
+            return query(*entidades, **kwargs)
+
+        session.query = query_en_carrera
+        return session
+
+    det.session_factory = con_carrera
+    with caplog.at_level("INFO", logger="fraud.detector"):
+        det.process(_tx(1))  # su INSERT choca con el de la API (IntegrityError)
+    det.session_factory = original
+    assert not carrera[0] and "se encola para publicarla" in caplog.text
+    assert _n_alertas(det) == 1 and len(_filas(det)) == 1
+    assert det.bus.publicadas() == _tx_ids(1)
+
+
+def test_un_detector_que_publica_tambien_encola():
+    with pytest.raises(ValueError, match="requiere encolar_alertas"):
+        FraudDetector(model=None, feature_store=None, bus=InMemoryBus(), session_factory=None,
+                      settings=Settings(), encolar_alertas=False)
 
 
 def test_la_fila_sigue_bloqueada_mientras_se_espera_la_confirmacion(det):
@@ -487,9 +556,12 @@ def test_la_configuracion_del_outbox_rechaza_valores_sin_sentido(campo, valor):
 
 
 def test_la_configuracion_del_outbox_se_lee_del_entorno(monkeypatch):
+    assert Settings().score_api_publica_alertas is True
     monkeypatch.setenv("FRAUD_OUTBOX_SWEEP_INTERVAL_SECONDS", "2.5")
     monkeypatch.setenv("FRAUD_OUTBOX_BATCH_SIZE", "7")
     monkeypatch.setenv("FRAUD_OUTBOX_PUBLISH_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("FRAUD_SCORE_API_PUBLICA_ALERTAS", "false")
     settings = Settings()
     assert (settings.outbox_sweep_interval_seconds, settings.outbox_batch_size,
             settings.outbox_publish_timeout_seconds) == (2.5, 7, 3.0)
+    assert settings.score_api_publica_alertas is False

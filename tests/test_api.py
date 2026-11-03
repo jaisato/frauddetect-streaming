@@ -1,3 +1,12 @@
+import pytest
+from sqlalchemy import func, select
+
+from fraud.bus import InMemoryBus
+from fraud.config import Settings
+from fraud.db import Alert, AlertOutbox, build_session_factory
+from fraud.detector import FraudDetector
+from fraud.features import InMemoryFeatureStore
+from fraud.model import load
 from fraud.simulator import BASE_TS
 
 NORMAL_TX = {
@@ -47,16 +56,78 @@ def test_alertas_persistidas_y_consultables(client):
     assert detail["card_id"] == alert["card_id"]
 
 
-def test_score_persiste_la_alerta_sin_fila_en_el_outbox(client):
-    """POST /score no publica en fraud-alerts: su alerta no pasa por el outbox."""
-    from sqlalchemy import func, select
+class _BusQueNoSeUsa:
+    """Sustituye al bus en memoria del detector de la API: nada debe publicar en el."""
 
-    from fraud.db import Alert, AlertOutbox
+    def publish(self, *args, **kwargs):
+        raise AssertionError("POST /score no debe publicar")
 
+    publish_and_wait = publish
+
+
+def test_score_encola_la_alerta_en_el_outbox_sin_publicarla_ni_tocar_kafka(
+    model_dir, tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from fraud.api.main import create_app
+
+    def sin_kafka(*args, **kwargs):
+        raise AssertionError("la API no debe conectar con Kafka")
+
+    confluent_kafka = pytest.importorskip("confluent_kafka")
+    for clase in ("Producer", "Consumer"):
+        monkeypatch.setattr(confluent_kafka, clase, sin_kafka)
+    monkeypatch.setattr("fraud.bus.KafkaBus.__init__", sin_kafka)
+    # Como en los compose, donde el resto del sistema usa Kafka.
+    settings = Settings(environment="test", model_dir=model_dir, bus_backend="kafka",
+                        database_url=f"sqlite:///{tmp_path}/fraud_api.db",
+                        feature_store_backend="memory")
+    with TestClient(create_app(settings)) as c:
+        scorer = c.app.state.scorer
+        assert scorer.outbox is None  # sin relay
+        scorer.bus = _BusQueNoSeUsa()
+        assert c.post("/score", json=FRAUD_TX).json()["is_alert"] is True
+        with c.app.state.session_factory() as session:
+            alerta = session.scalars(select(Alert)).one()
+            fila = session.scalars(select(AlertOutbox)).one()
+    # La fila se escribio con la alerta y espera al relay del detector.
+    assert fila.tx_id == alerta.tx_id and fila.payload["alert_id"] == alerta.id
+    assert fila.message_key == alerta.card_id
+    assert fila.published_at is None and fila.attempts == 0
+
+
+def test_score_sin_publicar_alertas_no_escribe_fila_en_el_outbox(model_dir, tmp_path):
+    with _client_con(model_dir, tmp_path, environment="test",
+                     score_api_publica_alertas=False) as c:
+        assert c.post("/score", json=FRAUD_TX).json()["is_alert"] is True
+        with c.app.state.session_factory() as session:
+            assert session.scalar(select(func.count()).select_from(Alert)) == 1
+            assert session.scalar(select(func.count()).select_from(AlertOutbox)) == 0
+
+
+def test_la_alerta_de_score_la_publica_un_detector_y_no_se_duplica_si_llega_por_kafka(
+    client, model_dir
+):
     assert client.post("/score", json=FRAUD_TX).json()["is_alert"] is True
+    settings = client.app.state.settings.model_copy(update={"alert_threshold": 0.0})
+    model, _ = load(model_dir)
+    bus = InMemoryBus()
+    detector = FraudDetector(model=model, feature_store=InMemoryFeatureStore(), bus=bus,
+                             session_factory=build_session_factory(settings.database_url),
+                             settings=settings)
+    detector.run_forever()  # sin mensajes: solo el barrido del arranque
+    assert [m["tx_id"] for m in bus.consume(settings.alerts_topic)] == [FRAUD_TX["tx_id"]]
+
+    # La misma transaccion llega despues por Kafka: ni otra alerta ni otra fila ni otro
+    # mensaje en fraud-alerts.
+    bus.publish(settings.transactions_topic, FRAUD_TX)
+    detector.run_forever()
+    assert bus.pending(settings.transactions_topic) == bus.pending(settings.alerts_topic) == 0
     with client.app.state.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(Alert)) == 1
-        assert session.scalar(select(func.count()).select_from(AlertOutbox)) == 0
+        (fila,) = session.scalars(select(AlertOutbox)).all()
+    assert fila.published_at is not None and fila.attempts == 1
 
 
 def test_filtros_de_alertas(client):

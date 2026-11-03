@@ -6,8 +6,10 @@ Despues, `publicar_pendientes` publica las filas pendientes en orden de creacion
 solo marca `published_at` cuando Kafka confirma la entrega; `RelayOutbox` decide
 cuando: justo tras cada alerta si no hay fallos y, ademas, en barridos periodicos
 (al arrancar, tras cada mensaje y con el consumidor ocioso) que se espacian con
-backoff exponencial mientras Kafka no confirme. Si el detector encuentra ya guardada
-una alerta sin fila (la guardo POST /score, o es de antes del outbox), se la crea.
+backoff exponencial mientras Kafka no confirme. POST /score tambien escribe la fila
+de sus alertas, en su transaccion, pero no publica: lo hace el relay de un detector.
+Si se encuentra ya guardada una alerta sin fila (de antes del outbox o de POST /score
+sin publicar), se la crea.
 
 La clave del mensaje es el card_id: las alertas de una tarjeta van a la misma
 particion, en el orden en que se publican. La entrega es al menos una vez: si el

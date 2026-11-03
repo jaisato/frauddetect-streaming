@@ -190,17 +190,27 @@ class FraudDetector:
         session_factory,
         settings: Settings,
         *,
+        encolar_alertas: bool = True,
         publicar_alertas: bool = True,
     ) -> None:
+        """`encolar_alertas`: guarda el mensaje de cada alerta en el outbox, en la misma
+        transaccion. `publicar_alertas`: ademas corre el relay, que publica en Kafka
+        las filas pendientes del outbox (las suyas y las de la API). El detector hace
+        las dos cosas; el detector embebido de la API para POST /score solo encola
+        (o nada, con FRAUD_SCORE_API_PUBLICA_ALERTAS=false): sin relay, su bus en
+        memoria nunca marca una fila como publicada.
+        """
+        if publicar_alertas and not encolar_alertas:
+            raise ValueError("publicar_alertas requiere encolar_alertas: sin fila en el "
+                             "outbox, las alertas propias no se publicarian")
         self.model = model
         self.feature_store = feature_store
         self.bus = bus
         self.session_factory = session_factory
         self.settings = settings
-        # False: las alertas solo se persisten, sin fila en el outbox ni publicacion
-        # (el detector embebido de la API para POST /score).
+        self.encolar_alertas = encolar_alertas
         self.publicar_alertas = publicar_alertas
-        self.outbox = RelayOutbox()
+        self.outbox = RelayOutbox() if publicar_alertas else None
         # Mensajes descartados desde el arranque, por motivo ("invalid", "permanent").
         # El detector no expone metricas: el total sale en el log de cada descarte.
         self.descartados: Counter[str] = Counter()
@@ -242,7 +252,7 @@ class FraudDetector:
         with self.session_factory() as session:
             exists = session.query(Alert).filter_by(tx_id=tx.tx_id).first()
             if exists:
-                if self.publicar_alertas:
+                if self.encolar_alertas:
                     self._encolar_si_falta(session, exists)
                 return False
             alert = Alert(
@@ -258,23 +268,29 @@ class FraudDetector:
                 reasons=why,
             )
             session.add(alert)
-            if self.publicar_alertas:
+            if self.encolar_alertas:
                 session.add(fila_de_outbox(alert, self.settings.alerts_topic))
             try:
                 session.commit()
             except IntegrityError:
-                # Otro proceso (API /score o detector) inserto el mismo tx_id entre la
-                # consulta y el commit: la alerta (y, si la escribio un detector, su
-                # fila de outbox) ya existe, no es un error.
+                # Otro proceso (POST /score u otro detector) inserto el mismo tx_id
+                # entre la consulta y el commit: la alerta ya existe, no es un error.
+                # Si la guardo sin fila, se le da aqui, como a cualquier otra.
                 session.rollback()
+                if self.encolar_alertas:
+                    exists = session.query(Alert).filter_by(tx_id=tx.tx_id).first()
+                    if exists:
+                        self._encolar_si_falta(session, exists)
                 return False
         return True
 
     def _encolar_si_falta(self, session, alert: Alert) -> None:
         """Da su fila de outbox a una alerta ya guardada que no la tiene.
 
-        La guardo POST /score, que no publica, o es de antes del outbox; si su
-        transaccion llega por Kafka, tambien tiene que llegar a fraud-alerts.
+        Una alerta sin fila es de antes del outbox, de POST /score con
+        FRAUD_SCORE_API_PUBLICA_ALERTAS=false o de una API de una version que aun no
+        encolaba (durante un despliegue): si su transaccion vuelve a llegar, tambien
+        tiene que llegar a fraud-alerts.
         """
         if session.query(AlertOutbox.id).filter_by(tx_id=alert.tx_id).first():
             return
@@ -282,10 +298,11 @@ class FraudDetector:
         try:
             session.commit()
         except IntegrityError:
-            session.rollback()  # otro detector se la dio a la vez
+            session.rollback()  # otro proceso se la dio a la vez
             return
-        logger.info("Alerta ya guardada sin mensaje en el outbox (POST /score o anterior al "
-                    "outbox): se encola para publicarla tx_id=%r", alert.tx_id)
+        logger.info("Alerta ya guardada sin mensaje en el outbox (de antes del outbox o de "
+                    "POST /score sin publicar): se encola para publicarla tx_id=%r",
+                    alert.tx_id)
 
     def run_forever(
         self,
