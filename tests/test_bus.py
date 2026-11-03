@@ -5,8 +5,16 @@ import pytest
 from sqlalchemy import exc as sa_exc
 from sqlalchemy import select
 
-from fraud.bus import DeliveryError, KafkaBus, KafkaException
+from fraud.bus import (
+    DeliveryError,
+    KafkaBus,
+    KafkaException,
+    build_bus,
+    configuracion_del_productor,
+)
+from fraud.config import Settings
 from fraud.db import AlertOutbox
+from fraud.detector import bus_del_detector, espera_del_dlq, plazo_de_entrega
 from fraud.outbox import RelayOutbox
 from tests import errores_redis
 
@@ -276,7 +284,9 @@ def test_el_offset_solo_se_guarda_si_kafka_confirma_la_entrega_en_la_dlq(
 ):
     monkeypatch.setattr("fraud.detector.DLQ_DELIVERY_TIMEOUT_SECONDS", 0.05)
     det, _ = detector
-    det.settings = det.settings.model_copy(update={"dlq_topic": "transactions-dlq"})
+    det.settings = det.settings.model_copy(
+        update={"dlq_topic": "transactions-dlq", "outbox_publish_timeout_seconds": 0.05}
+    )
     primero = _msg(1)
     consumer = _FakeConsumer([primero, _msg(2)])
     producer = _FakeProducer(entrega=entrega)
@@ -332,7 +342,7 @@ def test_el_outbox_solo_marca_la_alerta_publicada_si_kafka_confirma_la_entrega(
     assert consumer.stored == [primero]
     fila = _fila_del_outbox(det)
     assert producer.produced == [("fraud-alerts", fila.payload)]
-    assert producer.keys == [_ALERTA["tx_id"]]
+    assert producer.keys == [_ALERTA["card_id"]]
     assert (fila.published_at is not None) is publicada
     assert fila.attempts == 1
     assert (fila.last_error is None) is publicada
@@ -405,3 +415,176 @@ def test_un_error_de_redis_solo_guarda_el_offset_si_es_de_datos(detector, linea)
         assert next(stream) == {"n": 2}
         assert sleeps == [] and consumer.stored == [primero]
     stream.close()
+
+
+class _Registro:
+    """Sustituye a Producer/Consumer de confluent-kafka y anota la configuracion."""
+
+    def __init__(self):
+        self.configs = []
+
+    def __call__(self, config):
+        self.configs.append(config)
+        return object()
+
+
+@pytest.fixture()
+def productores(monkeypatch):
+    confluent_kafka = pytest.importorskip("confluent_kafka")
+    registro = _Registro()
+    monkeypatch.setattr(confluent_kafka, "Producer", registro)
+    monkeypatch.setattr(confluent_kafka, "Consumer", registro)
+    return registro
+
+
+def test_el_productor_del_detector_descarta_lo_no_confirmado_en_lo_que_espera_el_relay(
+    productores,
+):
+    settings = Settings(bus_backend="kafka", kafka_bootstrap_servers="kafka:9092",
+                        outbox_publish_timeout_seconds=7)
+    bus = bus_del_detector(settings)
+    assert plazo_de_entrega(settings) == 7
+    assert productores.configs == [{"bootstrap.servers": "kafka:9092",
+                                    "message.timeout.ms": 7000}]
+    # Es del productor: el consumidor (que se crea al consumir) no lo lleva.
+    assert "message.timeout.ms" not in bus._consumer_config
+    # Con el bus en memoria no hay productor que configurar.
+    assert type(bus_del_detector(Settings())).__name__ == "InMemoryBus"
+
+
+def test_sin_plazo_el_productor_conserva_el_message_timeout_de_librdkafka(productores):
+    KafkaBus("kafka:9092", "grupo")
+    build_bus(Settings(bus_backend="kafka", kafka_bootstrap_servers="kafka:9092"))
+    assert productores.configs == [{"bootstrap.servers": "kafka:9092"}] * 2
+
+
+def test_el_simulador_conserva_el_message_timeout_de_librdkafka(monkeypatch):
+    """Publica sin esperar ni reintentar: no le afecta el plazo del detector."""
+    from fraud import simulator
+
+    llamadas = []
+
+    class _Bus:
+        def publish(self, topic, message, *, key=None):
+            raise _Fin
+
+    def build_bus_espia(settings, **kwargs):
+        llamadas.append(kwargs)
+        return _Bus()
+
+    monkeypatch.setattr("fraud.bus.build_bus", build_bus_espia)
+    monkeypatch.setattr("fraud.config.get_settings", lambda: Settings(bus_backend="kafka"))
+    monkeypatch.setattr("fraud.logging_conf.configure_logging", lambda level: None)
+    with pytest.raises(_Fin):
+        simulator.run_producer()
+    assert llamadas == [{}]
+
+
+@pytest.mark.parametrize(
+    ("segundos", "milisegundos"), [(10, 10000), (2.5, 2500), (0.0004, 1), (60, 60000)]
+)
+def test_el_message_timeout_se_redondea_hacia_arriba_a_milisegundos(segundos, milisegundos):
+    config = configuracion_del_productor("kafka:9092", segundos)
+    assert config["message.timeout.ms"] == milisegundos
+
+
+@pytest.mark.parametrize("segundos", [0, -1, float("nan"), float("inf"), 2_147_484])
+def test_un_message_timeout_de_cero_seria_infinito_y_se_rechaza(segundos):
+    """Ni 0 (infinito en librdkafka) ni lo que no cabe en message.timeout.ms."""
+    with pytest.raises(ValueError, match="infinito"):
+        configuracion_del_productor("kafka:9092", segundos)
+
+
+@pytest.mark.parametrize("segundos", [None, 0.003, 10.0, 60.0])
+def test_librdkafka_acepta_la_configuracion_del_productor(segundos):
+    """Crea el productor real: librdkafka valida la configuracion al crearlo."""
+    confluent_kafka = pytest.importorskip("confluent_kafka")
+    config = configuracion_del_productor("127.0.0.1:1", segundos)
+    confluent_kafka.Producer(config).flush(0)
+    if segundos is not None and segundos * 1000 <= 5:
+        # Por debajo del linger.ms por defecto (5 ms) solo vale porque no se fija
+        # linger.ms y librdkafka lo baja; fijado, rechazaria la configuracion.
+        with pytest.raises(KafkaException, match="linger.ms"):
+            confluent_kafka.Producer({**config, "linger.ms": 5})
+
+
+class _ProductorLento(_FakeProducer):
+    """Su informe de entrega llega `retraso` s despues de produce()."""
+
+    def __init__(self, retraso, **kwargs):
+        super().__init__(**kwargs)
+        self.retraso = retraso
+        self.producido_en = None
+
+    def produce(self, topic, value, key=None, on_delivery=None):
+        self.producido_en = time.monotonic()
+        super().produce(topic, value, key=key, on_delivery=on_delivery)
+
+    def poll(self, timeout):
+        if time.monotonic() - self.producido_en < self.retraso:
+            time.sleep(min(timeout, 0.01))
+            return 0
+        return super().poll(timeout)
+
+
+@pytest.mark.parametrize(
+    ("message_timeout", "entrega", "resultado"),
+    [
+        (0.05, "ok", None),  # entregada en el margen: confirmada, sin reintento ni copia
+        (0.05, "fallo", "no pudo entregar"),  # descartada: el veredicto de librdkafka
+        (None, "ok", "no confirmo"),  # 300 s de librdkafka: se rinde a su plazo
+        (1.0, "ok", "no confirmo"),  # el productor espera mas que quien publica
+    ],
+)
+def test_publish_and_wait_espera_el_veredicto_si_el_productor_descarta_antes(
+    monkeypatch, message_timeout, entrega, resultado
+):
+    """El informe llega 0,15 s despues de publicar, pasado el plazo de 0,05 s."""
+    monkeypatch.setattr("fraud.bus.MARGEN_DEL_VEREDICTO_SEGUNDOS", 0.3)
+    bus = _bus_con(_FakeConsumer([]), _ProductorLento(0.15, entrega=entrega))
+    bus.message_timeout_seconds = message_timeout
+    if resultado is None:
+        bus.publish_and_wait("fraud-alerts", {"tx_id": "t1"}, timeout=0.05)
+    else:
+        with pytest.raises(DeliveryError, match=resultado):
+            bus.publish_and_wait("fraud-alerts", {"tx_id": "t1"}, timeout=0.05)
+
+
+@pytest.mark.parametrize("message_timeout", [0.5, None])
+def test_con_librdkafka_y_kafka_inalcanzable_no_queda_la_copia_al_rendirse(message_timeout):
+    """Productor real contra un broker que no responde, esperando 0,5 s.
+
+    Con message.timeout.ms igual a la espera, publish_and_wait recibe el veredicto de
+    librdkafka (el mensaje se descarto: ya no puede entregarse despues); con los 300 s
+    de librdkafka se rinde con la copia en la cola, que saldria si Kafka volviera.
+    """
+    pytest.importorskip("confluent_kafka")
+    bus = KafkaBus("127.0.0.1:1", "grupo", message_timeout_seconds=message_timeout)
+    with pytest.raises(DeliveryError) as fallo:
+        bus.publish_and_wait("fraud-alerts", {"tx_id": "t1"}, timeout=0.5)
+    if message_timeout is None:
+        assert "no confirmo" in str(fallo.value) and len(bus._producer) >= 1
+    else:
+        assert "Message timed out" in str(fallo.value)
+
+
+@pytest.mark.parametrize(("plazo", "espera"), [(10.0, 10.0), (5.0, 10.0), (30.0, 30.0)])
+def test_el_dead_letter_espera_al_menos_el_message_timeout_del_productor(plazo, espera):
+    settings = Settings(outbox_publish_timeout_seconds=plazo)
+    assert espera_del_dlq(settings) == espera >= plazo_de_entrega(settings)
+
+
+def test_el_dead_letter_publica_con_esa_espera(detector):
+    det, _ = detector
+    det.settings = det.settings.model_copy(
+        update={"dlq_topic": "transactions-dlq", "outbox_publish_timeout_seconds": 30.0}
+    )
+    esperas = []
+
+    class _Bus:
+        def publish_and_wait(self, topic, message, timeout=10.0, *, key=None):
+            esperas.append((topic, timeout))
+
+    det.bus = _Bus()
+    det._handle({"tx_id": "t1"}, (1, 2), lambda s: None)  # invalido: va al dead-letter
+    assert esperas == [("transactions-dlq", 30.0)]

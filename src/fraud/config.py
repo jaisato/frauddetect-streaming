@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     outbox_sweep_interval_seconds: float = Field(default=5.0, gt=0)
     outbox_batch_size: int = Field(default=100, ge=1)
     outbox_publish_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # POST /score encola sus alertas en el outbox, en la misma transaccion que la
+    # alerta, y las publica el relay del detector (la API no conecta con Kafka).
+    # False: se guardan sin publicar, salvo que su transaccion llegue por Kafka.
+    score_api_publica_alertas: bool = True
+    # Horas que se conservan las filas ya publicadas del outbox como registro de lo
+    # enviado; el relay borra las mas antiguas como mucho una vez por hora. 0 = siempre.
+    # Hasta 100 anos: mas, la fecha de corte ya no cabria en un datetime.
+    outbox_retention_hours: float = Field(default=168.0, ge=0, le=100 * 365 * 24)
 
     # Feature store online: "memory" | "redis"
     feature_store_backend: str = "memory"

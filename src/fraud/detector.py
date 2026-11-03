@@ -17,6 +17,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta, timezone
 
 from pydantic import ValidationError
 from sqlalchemy import exc as sa_exc
@@ -34,9 +35,33 @@ logger = logging.getLogger(__name__)
 
 # Esperas entre reintentos ante un fallo transitorio o sistemico (Redis, BD, bus).
 RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
-# Espera maxima a que Kafka confirme la entrega en el dead-letter antes de que el bus
-# guarde el offset del mensaje original.
+# Espera a que Kafka confirme la entrega en el dead-letter antes de que el bus guarde
+# el offset del mensaje original; o mas, si el productor espera mas (espera_del_dlq).
 DLQ_DELIVERY_TIMEOUT_SECONDS = 10.0
+
+
+def plazo_de_entrega(settings: Settings) -> float:
+    """El `message.timeout.ms` del productor del detector, en segundos.
+
+    Es lo que el relay espera a que Kafka confirme cada alerta. KafkaBus espera
+    ademas hasta el veredicto de librdkafka (como mucho MARGEN_DEL_VEREDICTO_SEGUNDOS
+    mas): el relay no se rinde con su copia aun en la cola, que ya no puede llegar
+    despues y duplicarse con el reintento (salvo si ya iba en camino al broker). Con
+    los 300 s de librdkafka, cada intento fallido de una caida dejaba la suya en la
+    cola y se entregaban todas al volver Kafka.
+    """
+    return settings.outbox_publish_timeout_seconds
+
+
+def espera_del_dlq(settings: Settings) -> float:
+    """Lo que espera el dead-letter la confirmacion: 10 s, o el plazo de entrega si es mayor.
+
+    Comparte productor con el relay. Esperando al menos `plazo_de_entrega`, KafkaBus
+    espera tambien el veredicto de librdkafka (entregado o descartado) y no deja una
+    copia en la cola que se entregaria despues del reinicio; con un plazo menor que
+    10 s, librdkafka da el fallo al cumplirse el plazo.
+    """
+    return max(DLQ_DELIVERY_TIMEOUT_SECONDS, plazo_de_entrega(settings))
 
 
 class InvalidMessage(ValueError):
@@ -190,17 +215,27 @@ class FraudDetector:
         session_factory,
         settings: Settings,
         *,
+        encolar_alertas: bool = True,
         publicar_alertas: bool = True,
     ) -> None:
+        """`encolar_alertas`: guarda el mensaje de cada alerta en el outbox, en la misma
+        transaccion. `publicar_alertas`: ademas corre el relay, que publica en Kafka
+        las filas pendientes del outbox (las suyas y las de la API). El detector hace
+        las dos cosas; el detector embebido de la API para POST /score solo encola
+        (o nada, con FRAUD_SCORE_API_PUBLICA_ALERTAS=false): sin relay, su bus en
+        memoria nunca marca una fila como publicada.
+        """
+        if publicar_alertas and not encolar_alertas:
+            raise ValueError("publicar_alertas requiere encolar_alertas: sin fila en el "
+                             "outbox, las alertas propias no se publicarian")
         self.model = model
         self.feature_store = feature_store
         self.bus = bus
         self.session_factory = session_factory
         self.settings = settings
-        # False: las alertas solo se persisten, sin fila en el outbox ni publicacion
-        # (el detector embebido de la API para POST /score).
+        self.encolar_alertas = encolar_alertas
         self.publicar_alertas = publicar_alertas
-        self.outbox = RelayOutbox()
+        self.outbox = RelayOutbox() if publicar_alertas else None
         # Mensajes descartados desde el arranque, por motivo ("invalid", "permanent").
         # El detector no expone metricas: el total sale en el log de cada descarte.
         self.descartados: Counter[str] = Counter()
@@ -242,7 +277,7 @@ class FraudDetector:
         with self.session_factory() as session:
             exists = session.query(Alert).filter_by(tx_id=tx.tx_id).first()
             if exists:
-                if self.publicar_alertas:
+                if self.encolar_alertas:
                     self._encolar_si_falta(session, exists)
                 return False
             alert = Alert(
@@ -258,34 +293,65 @@ class FraudDetector:
                 reasons=why,
             )
             session.add(alert)
-            if self.publicar_alertas:
+            if self.encolar_alertas:
                 session.add(fila_de_outbox(alert, self.settings.alerts_topic))
             try:
                 session.commit()
             except IntegrityError:
-                # Otro proceso (API /score o detector) inserto el mismo tx_id entre la
-                # consulta y el commit: la alerta (y, si la escribio un detector, su
-                # fila de outbox) ya existe, no es un error.
+                # Otro proceso (POST /score u otro detector) inserto el mismo tx_id
+                # entre la consulta y el commit: la alerta ya existe, no es un error.
+                # Si la guardo sin fila, se le da aqui, como a cualquier otra.
                 session.rollback()
+                if self.encolar_alertas:
+                    exists = session.query(Alert).filter_by(tx_id=tx.tx_id).first()
+                    if exists:
+                        self._encolar_si_falta(session, exists)
                 return False
         return True
 
     def _encolar_si_falta(self, session, alert: Alert) -> None:
         """Da su fila de outbox a una alerta ya guardada que no la tiene.
 
-        La guardo POST /score, que no publica, o es de antes del outbox; si su
-        transaccion llega por Kafka, tambien tiene que llegar a fraud-alerts.
+        Una alerta sin fila es de antes del outbox, de POST /score con
+        FRAUD_SCORE_API_PUBLICA_ALERTAS=false o de una API de una version que aun no
+        encolaba (durante un despliegue): si su transaccion vuelve a llegar, tambien
+        tiene que llegar a fraud-alerts. Salvo que sea mas antigua que la retencion
+        del outbox: entonces su fila pudo existir, publicarse y purgarse, y volver a
+        encolarla la publicaria otra vez.
         """
         if session.query(AlertOutbox.id).filter_by(tx_id=alert.tx_id).first():
+            return
+        if self._fila_quiza_purgada(alert):
+            logger.info("Alerta ya guardada sin mensaje en el outbox, pero anterior a la "
+                        "retencion: su fila pudo publicarse y purgarse; no se encola "
+                        "tx_id=%r", alert.tx_id)
             return
         session.add(fila_de_outbox(alert, self.settings.alerts_topic))
         try:
             session.commit()
         except IntegrityError:
-            session.rollback()  # otro detector se la dio a la vez
+            session.rollback()  # otro proceso se la dio a la vez
             return
-        logger.info("Alerta ya guardada sin mensaje en el outbox (POST /score o anterior al "
-                    "outbox): se encola para publicarla tx_id=%r", alert.tx_id)
+        logger.info("Alerta ya guardada sin mensaje en el outbox (de antes del outbox o de "
+                    "POST /score sin publicar): se encola para publicarla tx_id=%r",
+                    alert.tx_id)
+
+    def _fila_quiza_purgada(self, alert: Alert) -> bool:
+        """True si la alerta es anterior a FRAUD_OUTBOX_RETENTION_HOURS (0: nunca).
+
+        Una fila se purga cuando su published_at es anterior a la retencion, y
+        published_at nunca es anterior a la alerta: si la alerta es mas reciente, su
+        fila, de haber existido, sigue ahi. Supone una retencion fija e igual en todos
+        los procesos: si se baja y despues se sube, una alerta cuya fila se purgo con
+        la corta podria volver a publicarse (los consumidores deduplican por event_id).
+        """
+        horas = self.settings.outbox_retention_hours
+        if horas <= 0 or alert.created_at is None:
+            return False
+        creada = alert.created_at
+        if creada.tzinfo is None:  # SQLite no guarda la zona: es UTC (utcnow)
+            creada = creada.replace(tzinfo=timezone.utc)
+        return creada < utcnow() - timedelta(hours=horas)
 
     def run_forever(
         self,
@@ -303,9 +369,11 @@ class FraudDetector:
             self._barrer_outbox()
 
     def _barrer_outbox(self) -> None:
-        """Barre las alertas pendientes del outbox si toca (intervalo o backoff)."""
+        """Barre las alertas pendientes del outbox si toca (intervalo o backoff) y, si
+        toca (cada hora), purga las publicadas mas antiguas que la retencion."""
         if self.publicar_alertas:
             self.outbox.barrer_si_toca(self.session_factory, self.bus, self.settings)
+            self.outbox.purgar_si_toca(self.session_factory, self.settings)
 
     def _handle(
         self,
@@ -392,7 +460,7 @@ class FraudDetector:
         if isinstance(exc, ValidationError):
             envelope["errors"] = _describe_invalid(exc)
         try:
-            self.bus.publish_and_wait(topic, envelope, DLQ_DELIVERY_TIMEOUT_SECONDS)
+            self.bus.publish_and_wait(topic, envelope, espera_del_dlq(self.settings))
         except Exception as pub_exc:  # noqa: BLE001 - se clasifica igual que el procesado
             if es_fallo_transitorio_o_sistemico(pub_exc):
                 # Dead-letter no disponible o entrega fallida o sin confirmar: no se
@@ -406,8 +474,14 @@ class FraudDetector:
                          topic, tx_id, type(pub_exc).__name__)
 
 
-def main() -> None:
+def bus_del_detector(settings: Settings) -> MessageBus:
+    """El bus del detector, con el `message.timeout.ms` de su productor en plazo_de_entrega."""
     from fraud.bus import build_bus
+
+    return build_bus(settings, message_timeout_seconds=plazo_de_entrega(settings))
+
+
+def main() -> None:
     from fraud.config import get_settings
     from fraud.db import build_session_factory
     from fraud.features import build_feature_store
@@ -422,7 +496,7 @@ def main() -> None:
     detector = FraudDetector(
         model=model,
         feature_store=build_feature_store(settings),
-        bus=build_bus(settings),
+        bus=bus_del_detector(settings),
         session_factory=build_session_factory(settings.database_url),
         settings=settings,
     )

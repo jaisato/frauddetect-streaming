@@ -1,5 +1,10 @@
+import os
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 from fraud.bus import InMemoryBus
 from fraud.config import Settings
@@ -52,3 +57,26 @@ def client(model_dir, tmp_path):
     app = create_app(settings)
     with TestClient(app) as c:
         yield c
+
+
+@pytest.fixture()
+def postgres_url():
+    """URL de un esquema PostgreSQL vacio, propio de la prueba y que se borra al acabar.
+
+    Solo con FRAUD_TEST_POSTGRES_URL (p. ej. postgresql+psycopg://u:p@localhost/db);
+    sin ella la prueba se salta: la suite normal no necesita PostgreSQL.
+    """
+    base = os.environ.get("FRAUD_TEST_POSTGRES_URL")
+    if not base:
+        pytest.skip("sin FRAUD_TEST_POSTGRES_URL")
+    esquema = f"prueba_{uuid.uuid4().hex[:12]}"
+    admin = create_engine(base)
+    with admin.begin() as conn:
+        conn.execute(text(f"CREATE SCHEMA {esquema}"))
+    url = make_url(base).update_query_dict({"options": f"-csearch_path={esquema}"})
+    try:
+        yield url.render_as_string(hide_password=False)
+    finally:
+        with admin.begin() as conn:
+            conn.execute(text(f"DROP SCHEMA {esquema} CASCADE"))
+        admin.dispose()

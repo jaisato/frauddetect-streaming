@@ -1,22 +1,26 @@
 """Outbox transaccional de alertas: escritura atomica, relay, caidas, reentregas y orden."""
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import event, func, select
 from sqlalchemy import exc as sa_exc
-from sqlalchemy import func, select
 
 from fraud.bus import DeliveryError, InMemoryBus
 from fraud.config import Settings
-from fraud.db import Alert, AlertOutbox
+from fraud.db import LONGITUD_CARD_ID, Alert, AlertOutbox, utcnow
 from fraud.detector import FraudDetector
 from fraud.domain import Transaction
 from fraud.outbox import (
+    PURGA_CADA_SEGUNDOS,
     RelayOutbox,
     espera_tras_fallos,
     event_id_de_alerta,
+    fila_de_outbox,
+    publicadas_antes_de,
+    purgar_publicadas,
     siguiente_pendiente,
 )
 from fraud.simulator import BASE_TS
@@ -102,11 +106,11 @@ def test_la_alerta_y_su_mensaje_se_guardan_juntos_y_se_publican_al_momento(det):
     with det.session_factory() as session:
         alerta = session.scalars(select(Alert)).one()
     (fila,) = _filas(det)
-    assert (fila.tx_id, fila.topic, fila.message_key) == (alerta.tx_id, ALERTAS, alerta.tx_id)
+    assert (fila.tx_id, fila.topic, fila.message_key) == (alerta.tx_id, ALERTAS, alerta.card_id)
     assert fila.event_id == event_id_de_alerta(alerta.tx_id)
     assert fila.published_at is not None and fila.attempts == 1 and fila.last_error is None
-    # Se publica el mensaje exacto de la fila, con clave tx_id.
-    assert det.bus.intentos == [(alerta.tx_id, alerta.tx_id)]
+    # Se publica el mensaje exacto de la fila, con clave card_id.
+    assert det.bus.intentos == [(alerta.tx_id, alerta.card_id)]
     (mensaje,) = list(det.bus.consume(ALERTAS))
     assert mensaje == fila.payload
     # Compatible con los consumidores de antes: los mismos campos con los mismos valores.
@@ -125,6 +129,57 @@ def test_el_event_id_es_estable_por_tx_id():
     assert uuid.UUID(event_id_de_alerta(tx_id)).version == 5
     # Fijado: si cambiara, los consumidores dejarian de deduplicar las republicaciones.
     assert event_id_de_alerta(tx_id) == "c9bee9c7-0b57-53f5-a136-9a1c7cdf0011"
+
+
+def test_las_alertas_de_una_tarjeta_comparten_clave_y_cada_una_tiene_su_event_id(det):
+    """Clave card_id: las alertas de una tarjeta van a la misma particion, en orden."""
+    tarjetas = ["card-a", "card-a", "card-b"]
+    for n, card_id in zip((1, 2, 3), tarjetas, strict=True):
+        det.process(dict(_tx(n), card_id=card_id))
+    assert det.bus.intentos == list(zip(_tx_ids(1, 2, 3), tarjetas, strict=True))
+    # Para deduplicar nada cambia: el event_id sigue saliendo del tx_id.
+    assert [(f.message_key, f.event_id) for f in _filas(det)] == [
+        (card_id, event_id_de_alerta(tx_id))
+        for card_id, tx_id in zip(tarjetas, _tx_ids(1, 2, 3), strict=True)
+    ]
+
+
+def _alerta_con_fila_de_antes(det, n):
+    """Alerta con su fila pendiente tal como la escribia la version anterior: clave tx_id."""
+    tx = Transaction(**_tx(n))
+    with det.session_factory() as session:
+        alerta = Alert(id=str(uuid.uuid4()), created_at=utcnow(), card_id=tx.card_id,
+                       tx_id=tx.tx_id, amount=tx.amount, country=tx.country,
+                       merchant_category=tx.merchant_category, score=0.99, reasons=[])
+        session.add(alerta)
+        session.add(fila_de_outbox(alerta, ALERTAS))
+        session.flush()
+        session.scalars(select(AlertOutbox)).one().message_key = tx.tx_id
+        session.commit()
+
+
+def test_una_fila_pendiente_de_antes_sale_con_la_clave_con_la_que_se_escribio(det):
+    _alerta_con_fila_de_antes(det, 1)
+    det.process(_tx(2))  # se publica al momento, empezando por la pendiente mas antigua
+    assert det.bus.intentos == [(_tx(1)["tx_id"], _tx(1)["tx_id"]),
+                                (_tx(2)["tx_id"], _tx(2)["card_id"])]
+    assert det.bus.publicadas() == _tx_ids(1, 2)
+
+
+def test_un_card_id_del_ancho_maximo_va_entero_en_la_clave(det):
+    card_id = "c" * LONGITUD_CARD_ID
+    det.process(dict(_tx(1), card_id=card_id))
+    assert _filas(det)[0].message_key == card_id
+    assert det.bus.intentos == [(_tx(1)["tx_id"], card_id)]
+
+
+def test_la_clave_del_outbox_tiene_el_ancho_de_un_card_id():
+    """El mismo en la transaccion, la alerta y la clave: ni se trunca ni se rechaza."""
+    (ancho,) = [m.max_length for m in Transaction.model_fields["card_id"].metadata
+                if hasattr(m, "max_length")]
+    assert ancho == LONGITUD_CARD_ID
+    assert Alert.__table__.c.card_id.type.length == LONGITUD_CARD_ID
+    assert AlertOutbox.__table__.c.message_key.type.length == LONGITUD_CARD_ID
 
 
 def test_si_falla_la_insercion_en_el_outbox_no_queda_la_alerta(det):
@@ -297,13 +352,44 @@ def test_una_reentrega_con_kafka_caido_no_duplica_y_la_fila_sale_al_volver(det):
     assert det.bus.publicadas() == _tx_ids(1)
 
 
-def test_una_alerta_de_post_score_se_publica_si_su_transaccion_llega_por_kafka(det):
-    """POST /score guarda la alerta sin fila (no publica); el stream no debe perderla."""
-    api = FraudDetector(model=det.model, feature_store=det.feature_store, bus=InMemoryBus(),
-                        session_factory=det.session_factory, settings=det.settings,
-                        publicar_alertas=False)
+def _api(det, **kwargs):
+    """Como el detector embebido de POST /score: encola (por defecto), nunca publica."""
+    return FraudDetector(model=det.model, feature_store=det.feature_store, bus=_Kafka(),
+                         session_factory=det.session_factory, settings=det.settings,
+                         publicar_alertas=False, **kwargs)
+
+
+def test_una_alerta_de_post_score_queda_pendiente_y_la_publica_el_relay_del_detector(det):
+    api = _api(det)
     api.process(_tx(1))
+    # La fila se escribe con la alerta, pero la API ni la intenta publicar: no tiene relay.
+    (fila,) = _filas(det)
+    assert _n_alertas(det) == 1 and fila.published_at is None and fila.attempts == 0
+    assert api.outbox is None and api.bus.intentos == []
+
+    det._barrer_outbox()  # un barrido del detector: al arrancar, tras un mensaje u ocioso
+    assert det.bus.publicadas() == _tx_ids(1)
+    (fila,) = _filas(det)
+    assert fila.published_at is not None and fila.message_key == _tx(1)["card_id"]
+    with det.session_factory() as session:
+        assert fila.payload["alert_id"] == session.scalars(select(Alert)).one().id
+
+
+def test_si_la_transaccion_de_post_score_llega_despues_por_kafka_no_se_duplica(det):
+    _api(det).process(_tx(1))
+    det.process(_tx(1))  # la misma transaccion, ahora consumida de Kafka
+    assert _n_alertas(det) == 1 and len(_filas(det)) == 1
+    assert det.bus.publicadas() == _tx_ids(1)  # la fila de la API, una sola vez
+    det.process(_tx(1))  # otra reentrega: ni otra fila ni otra publicacion
+    assert len(_filas(det)) == 1 and len(det.bus.intentos) == 1
+
+
+def test_con_post_score_sin_publicar_la_alerta_sale_si_su_transaccion_llega_por_kafka(det):
+    """FRAUD_SCORE_API_PUBLICA_ALERTAS=false: sin fila; el stream no debe perderla."""
+    _api(det, encolar_alertas=False).process(_tx(1))
     assert _n_alertas(det) == 1 and _filas(det) == []
+    det._barrer_outbox()
+    assert det.bus.publicadas() == []
 
     det.process(_tx(1))  # la misma transaccion, ahora consumida de Kafka
     (fila,) = _filas(det)
@@ -314,6 +400,44 @@ def test_una_alerta_de_post_score_se_publica_si_su_transaccion_llega_por_kafka(d
     assert det.bus.publicadas() == _tx_ids(1)
     det.process(_tx(1))  # otra reentrega: ni otra fila ni otra publicacion
     assert len(_filas(det)) == 1 and len(det.bus.intentos) == 1
+
+
+def test_una_alerta_sin_fila_guardada_entre_la_consulta_y_el_commit_recibe_la_suya(
+    det, caplog
+):
+    """POST /score sin publicar guarda la alerta justo despues de que el detector mire."""
+    api = _api(det, encolar_alertas=False)
+    original = det.session_factory
+    carrera = [True]
+
+    def con_carrera():
+        session = original()
+        query = session.query
+
+        def query_en_carrera(*entidades, **kwargs):
+            if carrera[0] and entidades == (Alert,):
+                carrera[0] = False
+                api.process(_tx(1))
+                return type("Q", (), {"filter_by": lambda self, **kw: self,
+                                      "first": lambda self: None})()
+            return query(*entidades, **kwargs)
+
+        session.query = query_en_carrera
+        return session
+
+    det.session_factory = con_carrera
+    with caplog.at_level("INFO", logger="fraud.detector"):
+        det.process(_tx(1))  # su INSERT choca con el de la API (IntegrityError)
+    det.session_factory = original
+    assert not carrera[0] and "se encola para publicarla" in caplog.text
+    assert _n_alertas(det) == 1 and len(_filas(det)) == 1
+    assert det.bus.publicadas() == _tx_ids(1)
+
+
+def test_un_detector_que_publica_tambien_encola():
+    with pytest.raises(ValueError, match="requiere encolar_alertas"):
+        FraudDetector(model=None, feature_store=None, bus=InMemoryBus(), session_factory=None,
+                      settings=Settings(), encolar_alertas=False)
 
 
 def test_la_fila_sigue_bloqueada_mientras_se_espera_la_confirmacion(det):
@@ -337,6 +461,7 @@ def test_la_fila_sigue_bloqueada_mientras_se_espera_la_confirmacion(det):
             eventos.append("publish")
             super().publish_and_wait(topic, message, timeout, key=key)
 
+    det.settings = det.settings.model_copy(update={"outbox_retention_hours": 0})  # sin purga
     det.bus = _KafkaEspia()
     det.bus.caido = True
     det.process(_tx(1))
@@ -424,10 +549,163 @@ def test_en_postgresql_el_barrido_bloquea_la_fila_y_otra_replica_se_la_salta():
     assert "FOR UPDATE" not in str(siguiente_pendiente().compile(dialect=sqlite.dialect()))
 
 
+# --- Purga de las filas publicadas -------------------------------------------------
+
+
+def _alerta_y_fila(det, n, *, publicada_hace=None, creada_hace=None):
+    """Alerta con su fila: publicada hace `publicada_hace` horas, o pendiente si es None."""
+    tx = Transaction(**_tx(n))
+    creada = utcnow() - timedelta(hours=creada_hace if creada_hace is not None
+                                  else (publicada_hace or 0))
+    with det.session_factory() as session:
+        alerta = Alert(id=str(uuid.uuid4()), created_at=creada, card_id=tx.card_id,
+                       tx_id=tx.tx_id, amount=tx.amount, country=tx.country,
+                       merchant_category=tx.merchant_category, score=0.99, reasons=[])
+        session.add(alerta)
+        fila = fila_de_outbox(alerta, ALERTAS)
+        fila.created_at = creada
+        if publicada_hace is not None:
+            fila.attempts = 1
+            fila.published_at = utcnow() - timedelta(hours=publicada_hace)
+        session.add(fila)
+        session.commit()
+
+
+def _deletes(det):
+    """Cuenta los DELETE sobre alert_outbox que se ejecuten a partir de ahora."""
+    sentencias = []
+
+    def anotar(conn, cursor, sql, params, context, executemany):
+        if sql.lstrip().upper().startswith("DELETE FROM ALERT_OUTBOX"):
+            sentencias.append(sql)
+
+    event.listen(det.session_factory.kw["bind"], "before_cursor_execute", anotar)
+    return sentencias
+
+
+def _tx_ids_en_outbox(det):
+    return [f.tx_id for f in _filas(det)]
+
+
+def test_la_purga_borra_solo_las_publicadas_antes_de_la_retencion(det, caplog):
+    assert det.settings.outbox_retention_hours == 168  # una semana por defecto
+    _alerta_y_fila(det, 1, publicada_hace=400)
+    _alerta_y_fila(det, 2, creada_hace=300)  # pendiente de hace casi dos semanas
+    _alerta_y_fila(det, 3, publicada_hace=169)
+    _alerta_y_fila(det, 4, publicada_hace=167)
+    _alerta_y_fila(det, 5)  # pendiente reciente
+    with caplog.at_level("INFO", logger="fraud.outbox"):
+        assert det.outbox.purgar(det.session_factory, det.settings) == 2
+    assert "purgadas 2 alertas publicadas antes de" in caplog.text
+    # Ni las pendientes (por antiguas que sean) ni las publicadas dentro de la
+    # retencion; las alertas no se tocan.
+    assert _tx_ids_en_outbox(det) == _tx_ids(2, 4, 5)
+    assert _n_alertas(det) == 5
+
+
+def test_purgar_publicadas_va_por_lotes_acotados(det):
+    for n in range(1, 6):
+        _alerta_y_fila(det, n, publicada_hace=200)
+    deletes = _deletes(det)
+    antes_de = utcnow() - timedelta(hours=168)
+    assert purgar_publicadas(det.session_factory, antes_de=antes_de, lote=2, lotes=2) == 4
+    assert len(deletes) == 2 and _tx_ids_en_outbox(det) == _tx_ids(5)  # las mas antiguas
+    assert purgar_publicadas(det.session_factory, antes_de=antes_de, lote=2, lotes=2) == 1
+    assert len(deletes) == 3 and _filas(det) == []  # un lote a medias: no hay mas
+
+
+def test_si_la_purga_llena_sus_lotes_sigue_en_el_proximo_barrido(det, monkeypatch):
+    monkeypatch.setattr("fraud.outbox.LOTE_DE_PURGA", 2)
+    monkeypatch.setattr("fraud.outbox.LOTES_POR_PURGA", 2)
+    for n in range(1, 6):
+        _alerta_y_fila(det, n, publicada_hace=200)
+    reloj = det.outbox.reloj
+    det._barrer_outbox()  # la primera purga, al arrancar: 4 filas, puede quedar mas
+    assert len(_filas(det)) == 1
+    assert det.outbox.proxima_purga == reloj() + det.settings.outbox_sweep_interval_seconds
+    reloj.avanzar(det.settings.outbox_sweep_interval_seconds)
+    det._barrer_outbox()
+    assert _filas(det) == []
+    assert det.outbox.proxima_purga == reloj() + PURGA_CADA_SEGUNDOS
+
+
+def test_la_purga_corre_al_arrancar_y_despues_como_mucho_cada_hora(det):
+    _alerta_y_fila(det, 1, publicada_hace=200)
+    reloj = det.outbox.reloj
+    det._barrer_outbox()
+    assert _filas(det) == []
+    _alerta_y_fila(det, 2, publicada_hace=200)
+    deletes = _deletes(det)
+    for _ in range(3):  # barridos tras mensajes u ociosos: aun no toca purgar
+        reloj.avanzar(det.settings.outbox_sweep_interval_seconds)
+        det._barrer_outbox()
+    assert deletes == [] and _tx_ids_en_outbox(det) == _tx_ids(2)
+    reloj.ahora = det.outbox.proxima_purga
+    det._barrer_outbox()
+    assert len(deletes) == 1 and _filas(det) == []
+
+
+def test_con_retencion_cero_no_se_purga_nunca(det):
+    det.settings = det.settings.model_copy(update={"outbox_retention_hours": 0})
+    _alerta_y_fila(det, 1, publicada_hace=10_000)
+    deletes = _deletes(det)
+    for _ in range(3):
+        det._barrer_outbox()
+        det.outbox.reloj.avanzar(PURGA_CADA_SEGUNDOS)
+    assert deletes == [] and _tx_ids_en_outbox(det) == _tx_ids(1)
+
+
+def test_un_fallo_de_la_purga_se_registra_y_no_para_el_detector(det, monkeypatch, caplog):
+    def falla(*args, **kwargs):
+        raise sa_exc.OperationalError("DELETE FROM alert_outbox ...", {},
+                                      Exception("server closed the connection"))
+
+    monkeypatch.setattr("fraud.outbox.purgar_publicadas", falla)
+    for n in (1, 2):
+        det.bus.publish(det.settings.transactions_topic, _tx(n))
+    with caplog.at_level("ERROR"):
+        det.run_forever(sleep=lambda s: None)  # no relanza: sigue consumiendo y publicando
+    assert det.bus.publicadas() == _tx_ids(1, 2)
+    assert det.bus.pending(det.settings.transactions_topic) == 0
+    assert ("Outbox: no se pudieron purgar las alertas publicadas (OperationalError en "
+            in caplog.text)
+    assert "reintento en 3600 s" in caplog.text
+    assert det.outbox.proxima_purga == det.outbox.reloj() + PURGA_CADA_SEGUNDOS
+
+
+def test_una_alerta_anterior_a_la_retencion_sin_fila_no_se_vuelve_a_publicar(det, caplog):
+    """Su fila pudo publicarse y purgarse: encolarla otra vez la duplicaria."""
+    _alerta_y_fila(det, 1, publicada_hace=200)
+    det.outbox.purgar(det.session_factory, det.settings)
+    assert _filas(det) == [] and _n_alertas(det) == 1
+    with caplog.at_level("INFO", logger="fraud.detector"):
+        det.process(_tx(1))  # su transaccion vuelve a llegar (un reproceso del topico)
+    assert _filas(det) == [] and det.bus.intentos == []
+    assert "anterior a la retencion" in caplog.text
+    # Sin retencion no se purga nada: una alerta antigua sin fila no tuvo nunca fila.
+    det.settings = det.settings.model_copy(update={"outbox_retention_hours": 0})
+    det.process(_tx(1))
+    assert det.bus.publicadas() == _tx_ids(1)
+
+
+def test_en_postgresql_la_purga_bloquea_sus_filas_y_otra_replica_se_las_salta():
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    sql = str(publicadas_antes_de(utcnow(), 10).compile(dialect=postgresql.dialect()))
+    assert ("WHERE alert_outbox.published_at IS NOT NULL AND alert_outbox.published_at < "
+            in sql)
+    assert "ORDER BY alert_outbox.published_at" in sql
+    assert sql.rstrip().endswith("FOR UPDATE SKIP LOCKED")
+    assert "FOR UPDATE" not in str(publicadas_antes_de(utcnow(), 10).compile(
+        dialect=sqlite.dialect()))
+
+
 @pytest.mark.parametrize(
     ("campo", "valor"),
     [("outbox_sweep_interval_seconds", 0), ("outbox_batch_size", 0),
-     ("outbox_publish_timeout_seconds", -1), ("outbox_publish_timeout_seconds", 61)],
+     ("outbox_publish_timeout_seconds", -1), ("outbox_publish_timeout_seconds", 61),
+     ("outbox_retention_hours", -1), ("outbox_retention_hours", float("inf")),
+     ("outbox_retention_hours", 10**7)],
 )
 def test_la_configuracion_del_outbox_rechaza_valores_sin_sentido(campo, valor):
     with pytest.raises(ValidationError):
@@ -435,9 +713,15 @@ def test_la_configuracion_del_outbox_rechaza_valores_sin_sentido(campo, valor):
 
 
 def test_la_configuracion_del_outbox_se_lee_del_entorno(monkeypatch):
+    assert Settings().score_api_publica_alertas is True
+    assert Settings().outbox_retention_hours == 168
     monkeypatch.setenv("FRAUD_OUTBOX_SWEEP_INTERVAL_SECONDS", "2.5")
     monkeypatch.setenv("FRAUD_OUTBOX_BATCH_SIZE", "7")
     monkeypatch.setenv("FRAUD_OUTBOX_PUBLISH_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("FRAUD_SCORE_API_PUBLICA_ALERTAS", "false")
+    monkeypatch.setenv("FRAUD_OUTBOX_RETENTION_HOURS", "0")
     settings = Settings()
     assert (settings.outbox_sweep_interval_seconds, settings.outbox_batch_size,
             settings.outbox_publish_timeout_seconds) == (2.5, 7, 3.0)
+    assert settings.score_api_publica_alertas is False
+    assert settings.outbox_retention_hours == 0
