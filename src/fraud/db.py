@@ -1,4 +1,4 @@
-"""Persistencia de alertas (SQLAlchemy 2.0; SQLite dev / PostgreSQL prod)."""
+"""Persistencia de alertas y de su outbox (SQLAlchemy 2.0; SQLite dev / PostgreSQL prod)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,17 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import JSON, DateTime, Float, String, create_engine
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    String,
+    create_engine,
+    text,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -45,6 +55,43 @@ class Alert(Base):
             "score": self.score,
             "reasons": self.reasons or [],
         }
+
+
+class AlertOutbox(Base):
+    """Mensaje de una alerta para `fraud-alerts`, pendiente o ya publicado (outbox).
+
+    El detector lo inserta en la misma transaccion que su `Alert`, con el mensaje
+    exacto que se publicara; el relay (`fraud.outbox`) lo publica y solo marca
+    `published_at` cuando Kafka confirma la entrega. `published_at` nulo = pendiente.
+    Las filas publicadas se conservan como registro de lo enviado.
+    """
+
+    __tablename__ = "alert_outbox"
+    __table_args__ = (
+        # Solo las pendientes y en orden de creacion: el barrido encuentra la mas
+        # antigua sin recorrer las ya publicadas.
+        Index(
+            "ix_alert_outbox_pendientes",
+            "id",
+            postgresql_where=text("published_at IS NULL"),
+            sqlite_where=text("published_at IS NULL"),
+        ),
+    )
+
+    # Secuencia de la BD: da el orden de creacion en el que se publican. En SQLite
+    # solo INTEGER PRIMARY KEY se autoincrementa.
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    # Estable por tx_id (uuid5): el mismo en cada reintento, para deduplicar.
+    event_id: Mapped[str] = mapped_column(String(36), unique=True)
+    tx_id: Mapped[str] = mapped_column(String(36), unique=True)
+    topic: Mapped[str] = mapped_column(String(249))  # longitud maxima de un topico de Kafka
+    message_key: Mapped[str] = mapped_column(String(36))
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 def build_session_factory(database_url: str):

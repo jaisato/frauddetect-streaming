@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,15 @@ class Settings(BaseSettings):
     # Topico dead-letter: el detector publica ahi, con el motivo, cada mensaje que
     # descarta (invalido o con un fallo permanente). Vacio = solo se descarta.
     dlq_topic: str = ""
+    # Outbox de alertas (README, «Publicación de alertas»): cada cuanto se barren las
+    # pendientes cuando Kafka responde (tras un fallo, con backoff exponencial), cuantas
+    # se publican como mucho por barrido y cuanto se espera, por alerta, a que Kafka
+    # confirme la entrega. Ese tiempo es tambien el plazo de cada barrido, que bloquea
+    # el consumo como mucho unas dos veces: el tope lo deja lejos de los 300 s de
+    # max.poll.interval.ms.
+    outbox_sweep_interval_seconds: float = Field(default=5.0, gt=0)
+    outbox_batch_size: int = Field(default=100, ge=1)
+    outbox_publish_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
     # Feature store online: "memory" | "redis"
     feature_store_backend: str = "memory"

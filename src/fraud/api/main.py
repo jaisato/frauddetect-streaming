@@ -45,13 +45,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ensure_model(settings.model_dir)
         model, metadata = load(settings.model_dir)
         app.state.model_metadata = metadata
-        # Detector embebido para el endpoint /score (bus en memoria: no re-publica)
+        # Detector embebido para el endpoint /score: persiste la alerta pero no la
+        # publica en fraud-alerts (la API no conecta con Kafka), asi que tampoco le
+        # escribe fila en el outbox, que publicaria el detector.
         app.state.scorer = FraudDetector(
             model=model,
             feature_store=build_feature_store(settings),
             bus=InMemoryBus(),
             session_factory=app.state.session_factory,
             settings=settings,
+            publicar_alertas=False,
         )
         yield
 

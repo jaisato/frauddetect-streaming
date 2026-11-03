@@ -1,0 +1,443 @@
+"""Outbox transaccional de alertas: escritura atomica, relay, caidas, reentregas y orden."""
+
+import uuid
+from datetime import datetime
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import exc as sa_exc
+from sqlalchemy import func, select
+
+from fraud.bus import DeliveryError, InMemoryBus
+from fraud.config import Settings
+from fraud.db import Alert, AlertOutbox
+from fraud.detector import FraudDetector
+from fraud.domain import Transaction
+from fraud.outbox import (
+    RelayOutbox,
+    espera_tras_fallos,
+    event_id_de_alerta,
+    siguiente_pendiente,
+)
+from fraud.simulator import BASE_TS
+
+ALERTAS = "fraud-alerts"
+
+
+def _tx(n):
+    return {"tx_id": f"00000000-0000-0000-0000-{n:012d}", "card_id": f"card-outbox-{n}",
+            "amount": 999.0, "country": "NG", "merchant_category": "cripto",
+            "timestamp": BASE_TS + 3600 + n}
+
+
+def _tx_ids(*ns):
+    return [_tx(n)["tx_id"] for n in ns]
+
+
+class _Reloj:
+    """Reloj monotono que solo avanza a mano."""
+
+    def __init__(self):
+        self.ahora = 1000.0
+
+    def __call__(self):
+        return self.ahora
+
+    def avanzar(self, segundos):
+        self.ahora += segundos
+
+
+class _Kafka(InMemoryBus):
+    """Bus en memoria que, mientras esta `caido` (o para los tx_id de `fallar_en`), no
+    confirma la entrega en fraud-alerts. Anota cada intento: (tx_id, clave)."""
+
+    def __init__(self):
+        super().__init__()
+        self.caido = False
+        self.fallar_en = set()
+        self.intentos = []
+
+    def publish_and_wait(self, topic, message, timeout=10.0, *, key=None):
+        if topic == ALERTAS:
+            self.intentos.append((message["tx_id"], key))
+            if self.caido or message["tx_id"] in self.fallar_en:
+                raise DeliveryError(f"Kafka no confirmo la entrega en {topic} en {timeout:g} s")
+        super().publish_and_wait(topic, message, timeout, key=key)
+
+    def publicadas(self):
+        """tx_id de las alertas que llegaron al topico, en orden (las consume)."""
+        return [m["tx_id"] for m in self.consume(ALERTAS)]
+
+
+class _ProcesoMuerto(BaseException):
+    """El proceso muere (SIGKILL, OOM...): ningun `except Exception` lo intercepta."""
+
+
+def _muere(*args, **kwargs):
+    raise _ProcesoMuerto
+
+
+@pytest.fixture()
+def det(detector):
+    det, _ = detector
+    det.settings.alert_threshold = 0.0  # toda transaccion es alerta
+    det.bus = _Kafka()
+    det.outbox = RelayOutbox(reloj=_Reloj())
+    return det
+
+
+def _filas(det):
+    with det.session_factory() as session:
+        return session.scalars(select(AlertOutbox).order_by(AlertOutbox.id)).all()
+
+
+def _n_alertas(det):
+    with det.session_factory() as session:
+        return session.scalar(select(func.count()).select_from(Alert))
+
+
+def test_la_alerta_y_su_mensaje_se_guardan_juntos_y_se_publican_al_momento(det):
+    det.process(_tx(1))
+
+    with det.session_factory() as session:
+        alerta = session.scalars(select(Alert)).one()
+    (fila,) = _filas(det)
+    assert (fila.tx_id, fila.topic, fila.message_key) == (alerta.tx_id, ALERTAS, alerta.tx_id)
+    assert fila.event_id == event_id_de_alerta(alerta.tx_id)
+    assert fila.published_at is not None and fila.attempts == 1 and fila.last_error is None
+    # Se publica el mensaje exacto de la fila, con clave tx_id.
+    assert det.bus.intentos == [(alerta.tx_id, alerta.tx_id)]
+    (mensaje,) = list(det.bus.consume(ALERTAS))
+    assert mensaje == fila.payload
+    # Compatible con los consumidores de antes: los mismos campos con los mismos valores.
+    assert {k: mensaje[k] for k in ("tx_id", "card_id", "score", "reasons")} == {
+        "tx_id": alerta.tx_id, "card_id": alerta.card_id, "score": alerta.score,
+        "reasons": alerta.reasons,
+    }
+    assert mensaje["event_id"] == fila.event_id and mensaje["alert_id"] == alerta.id
+    creada = datetime.fromisoformat(mensaje["created_at"])
+    assert creada.replace(tzinfo=None) == alerta.created_at.replace(tzinfo=None)
+
+
+def test_el_event_id_es_estable_por_tx_id():
+    tx_id = _tx(1)["tx_id"]
+    assert event_id_de_alerta(tx_id) == event_id_de_alerta(tx_id) != event_id_de_alerta("otro")
+    assert uuid.UUID(event_id_de_alerta(tx_id)).version == 5
+    # Fijado: si cambiara, los consumidores dejarian de deduplicar las republicaciones.
+    assert event_id_de_alerta(tx_id) == "c9bee9c7-0b57-53f5-a136-9a1c7cdf0011"
+
+
+def test_si_falla_la_insercion_en_el_outbox_no_queda_la_alerta(det):
+    # Esquema sin migrar: falta la tabla del outbox (en PostgreSQL, ProgrammingError).
+    with det.session_factory() as session:
+        AlertOutbox.__table__.drop(session.get_bind())
+    det.bus.publish(det.settings.transactions_topic, _tx(1))
+    det.bus.publish(det.settings.transactions_topic, _tx(2))
+    sleeps = []
+    with pytest.raises(sa_exc.OperationalError):
+        det.run_forever(retry_delays=(1, 2), sleep=sleeps.append)
+    # Se deshace la transaccion entera: ninguna alerta sin su mensaje. Y es un fallo
+    # sistemico: se reintenta y para sin confirmar el mensaje.
+    assert _n_alertas(det) == 0
+    assert sleeps == [1, 2]
+    assert det.bus.pending(det.settings.transactions_topic) == 1
+
+
+def test_si_falla_la_insercion_de_la_alerta_no_queda_fila_en_el_outbox(det):
+    """Otro proceso inserta la misma alerta entre la consulta y el commit."""
+    tx = Transaction(**_tx(1))
+    with det.session_factory() as session:
+        session.add(Alert(card_id=tx.card_id, tx_id=tx.tx_id, amount=tx.amount,
+                          country=tx.country, merchant_category=tx.merchant_category,
+                          score=0.99, reasons=[]))
+        session.commit()
+    original = det.session_factory
+
+    def sin_comprobacion():
+        session = original()
+        session.query = lambda *a, **k: type(
+            "Q", (), {"filter_by": lambda self, **kw: self, "first": lambda self: None}
+        )()
+        return session
+
+    det.session_factory = sin_comprobacion
+    assert det._persist_alert(tx, 0.95, ["x"]) is False  # IntegrityError: rollback
+    det.session_factory = original
+    assert _n_alertas(det) == 1 and _filas(det) == []
+
+
+def test_un_fallo_de_la_bd_al_barrer_no_relanza(det, caplog):
+    with det.session_factory() as session:
+        AlertOutbox.__table__.drop(session.get_bind())
+    with caplog.at_level("ERROR"):
+        assert det.outbox.barrer(det.session_factory, det.bus, det.settings) == 0
+    assert not det.outbox.sano
+    assert "OperationalError en " in caplog.text
+
+
+def test_si_kafka_no_confirma_la_fila_sigue_pendiente_y_la_publica_un_barrido_posterior(det):
+    det.bus.caido = True
+    assert det.process(_tx(1)).is_alert  # no relanza: la alerta ya esta en el outbox
+    (fila,) = _filas(det)
+    assert fila.published_at is None and fila.attempts == 1
+    assert fila.last_error.startswith("DeliveryError: Kafka no confirmo la entrega")
+    assert not det.outbox.sano
+
+    det.bus.caido = False
+    det._barrer_outbox()  # aun no toca: espera el intervalo
+    assert len(det.bus.intentos) == 1
+    det.outbox.reloj.avanzar(det.settings.outbox_sweep_interval_seconds)
+    det._barrer_outbox()
+    (fila,) = _filas(det)
+    assert fila.published_at is not None and fila.attempts == 2
+    assert det.bus.publicadas() == _tx_ids(1)
+    assert det.outbox.sano
+
+
+def test_con_kafka_caido_se_sigue_consumiendo_y_al_volver_se_publica_todo_en_orden(det, caplog):
+    det.bus.caido = True
+    for n in (1, 2, 3):
+        det.bus.publish(det.settings.transactions_topic, _tx(n))
+    sleeps = []
+    with caplog.at_level("ERROR"):
+        det.run_forever(sleep=sleeps.append)  # ni reintenta los mensajes ni relanza
+    assert sleeps == [] and not det.descartados
+    assert det.bus.pending(det.settings.transactions_topic) == 0
+    assert _n_alertas(det) == 3
+    assert [f.published_at for f in _filas(det)] == [None, None, None]
+    # Un solo intento: tras el fallo no se publica al momento (cada intento bloquea el
+    # consumo hasta el timeout) ni se barre antes de tiempo.
+    assert len(det.bus.intentos) == 1
+    assert "sigue pendiente, reintento en 5 s" in caplog.text
+
+    det.bus.caido = False
+    det.outbox.reloj.avanzar(det.settings.outbox_sweep_interval_seconds)
+    det._barrer_outbox()
+    assert det.bus.publicadas() == _tx_ids(1, 2, 3)
+    assert all(f.published_at is not None for f in _filas(det))
+
+
+def test_los_barridos_fallidos_se_espacian_con_backoff_exponencial(det):
+    det.bus.caido = True
+    det.process(_tx(1))
+    reloj = det.outbox.reloj
+    esperas = [det.outbox.proximo_barrido - reloj()]
+    for _ in range(6):
+        reloj.ahora = det.outbox.proximo_barrido
+        det._barrer_outbox()
+        esperas.append(det.outbox.proximo_barrido - reloj())
+    assert esperas == [5, 10, 20, 40, 60, 60, 60]
+    assert len(det.bus.intentos) == 7  # uno por barrido
+    assert _filas(det)[0].attempts == 7
+
+
+def test_una_caida_de_horas_no_desborda_el_backoff(det):
+    # Tras ~1025 fallos seguidos 5 * 2**(n-1) ya no cabe en un float (OverflowError).
+    det.bus.caido = True
+    det.process(_tx(1))
+    det.outbox.fallos_seguidos = 5000
+    det.outbox.reloj.ahora = det.outbox.proximo_barrido
+    det._barrer_outbox()  # no relanza
+    assert det.outbox.proximo_barrido - det.outbox.reloj() == 60
+    assert det.outbox.fallos_seguidos == 5001
+
+
+@pytest.mark.parametrize(
+    ("intervalo", "esperas"),
+    [(5.0, [5, 10, 20, 40, 60, 60]), (0.5, [0.5, 1, 2, 4, 8, 16]),
+     (90.0, [90, 90, 90, 90, 90, 90])],
+)
+def test_espera_tras_fallos(intervalo, esperas):
+    # Con un intervalo mayor que el tope, el tope es el propio intervalo.
+    assert [espera_tras_fallos(intervalo, n) for n in range(1, 7)] == esperas
+    assert espera_tras_fallos(intervalo, 10**6) == max(60.0, intervalo)
+
+
+@pytest.mark.parametrize("momento", ["tras-el-commit", "esperando-la-confirmacion"])
+def test_si_el_proceso_muere_antes_de_marcarla_la_publica_el_barrido_al_arrancar(det, momento):
+    if momento == "tras-el-commit":
+        det.outbox.tras_alerta = _muere
+    else:
+        det.bus.publish_and_wait = _muere
+    with pytest.raises(_ProcesoMuerto):
+        det.process(_tx(1))
+    (fila,) = _filas(det)
+    assert _n_alertas(det) == 1 and fila.published_at is None
+
+    reiniciado = FraudDetector(model=det.model, feature_store=det.feature_store, bus=_Kafka(),
+                               session_factory=det.session_factory, settings=det.settings)
+    reiniciado.run_forever(sleep=lambda s: None)  # sin mensajes: el barrido del arranque
+    assert reiniciado.bus.publicadas() == _tx_ids(1)
+    assert _filas(reiniciado)[0].published_at is not None
+
+
+def test_una_reentrega_no_duplica_nada_y_publica_la_fila_que_seguia_pendiente(det):
+    det.outbox.tras_alerta = _muere  # el proceso muere justo tras el commit
+    with pytest.raises(_ProcesoMuerto):
+        det.process(_tx(1))
+    # Reinicio: el offset no se guardo y Kafka reentrega la transaccion.
+    det.outbox = RelayOutbox(reloj=_Reloj())
+    det.process(_tx(1))
+    assert _n_alertas(det) == 1 and len(_filas(det)) == 1
+    assert det.bus.publicadas() == _tx_ids(1)
+    # Otra entrega mas no la republica: consta como publicada.
+    det.process(_tx(1))
+    assert det.bus.pending(ALERTAS) == 0 and len(det.bus.intentos) == 1
+
+
+def test_una_reentrega_con_kafka_caido_no_duplica_y_la_fila_sale_al_volver(det):
+    det.bus.caido = True
+    det.process(_tx(1))
+    det.process(_tx(1))  # reentrega con Kafka aun caido: no bloquea con otro intento
+    assert _n_alertas(det) == 1 and len(_filas(det)) == 1
+    assert len(det.bus.intentos) == 1
+    det.bus.caido = False
+    det.outbox.reloj.avanzar(det.settings.outbox_sweep_interval_seconds)
+    det._barrer_outbox()
+    assert det.bus.publicadas() == _tx_ids(1)
+
+
+def test_una_alerta_de_post_score_se_publica_si_su_transaccion_llega_por_kafka(det):
+    """POST /score guarda la alerta sin fila (no publica); el stream no debe perderla."""
+    api = FraudDetector(model=det.model, feature_store=det.feature_store, bus=InMemoryBus(),
+                        session_factory=det.session_factory, settings=det.settings,
+                        publicar_alertas=False)
+    api.process(_tx(1))
+    assert _n_alertas(det) == 1 and _filas(det) == []
+
+    det.process(_tx(1))  # la misma transaccion, ahora consumida de Kafka
+    (fila,) = _filas(det)
+    assert _n_alertas(det) == 1 and fila.published_at is not None
+    with det.session_factory() as session:
+        alerta = session.scalars(select(Alert)).one()
+    assert fila.payload["alert_id"] == alerta.id
+    assert det.bus.publicadas() == _tx_ids(1)
+    det.process(_tx(1))  # otra reentrega: ni otra fila ni otra publicacion
+    assert len(_filas(det)) == 1 and len(det.bus.intentos) == 1
+
+
+def test_la_fila_sigue_bloqueada_mientras_se_espera_la_confirmacion(det):
+    """El commit (que suelta el FOR UPDATE) llega despues de la entrega, nunca antes."""
+    eventos = []
+    original = det.session_factory
+
+    def con_commit_espia():
+        session = original()
+        commit = session.commit
+
+        def commit_espia():
+            eventos.append("commit")
+            commit()
+
+        session.commit = commit_espia
+        return session
+
+    class _KafkaEspia(_Kafka):
+        def publish_and_wait(self, topic, message, timeout=10.0, *, key=None):
+            eventos.append("publish")
+            super().publish_and_wait(topic, message, timeout, key=key)
+
+    det.bus = _KafkaEspia()
+    det.bus.caido = True
+    det.process(_tx(1))
+    det.process(_tx(2))
+    det.bus.caido = False
+    det.session_factory = con_commit_espia
+    eventos.clear()
+    det.outbox.reloj.avanzar(5)
+    det._barrer_outbox()
+    assert eventos == ["publish", "commit", "publish", "commit"]
+
+
+def test_un_barrido_lento_no_retiene_el_consumo_mas_alla_de_su_plazo(det):
+    det.bus.caido = True
+    for n in range(1, 6):
+        det.process(_tx(n))
+    det.bus.caido = False
+    reloj = det.outbox.reloj
+    reloj.avanzar(5)
+
+    class _KafkaLento(_Kafka):
+        """Confirma, pero cada entrega tarda 4 s (por debajo del timeout de 10 s)."""
+
+        def publish_and_wait(self, topic, message, timeout=10.0, *, key=None):
+            reloj.avanzar(4)
+            super().publish_and_wait(topic, message, timeout, key=key)
+
+    det.bus = _KafkaLento()
+    inicio = reloj()
+    det._barrer_outbox()
+    # Plazo de 10 s: empieza la primera (0 s), la segunda (4 s) y la tercera (8 s), que
+    # acaba a los 12 s; ya no empieza la cuarta. Puede quedar cola: el siguiente no espera.
+    assert reloj() - inicio == 12
+    assert det.bus.publicadas() == _tx_ids(1, 2, 3)
+    assert det.outbox.proximo_barrido == reloj()
+    det._barrer_outbox()
+    assert det.bus.publicadas() == _tx_ids(4, 5)
+
+
+def test_las_pendientes_salen_en_orden_y_ninguna_adelanta_a_la_que_falla(det):
+    det.bus.caido = True
+    for n in range(1, 6):
+        det.process(_tx(n))
+    assert [f.tx_id for f in _filas(det)] == _tx_ids(1, 2, 3, 4, 5)
+
+    # Kafka vuelve pero no confirma la tercera: salen la primera y la segunda y se para.
+    det.bus.caido = False
+    det.bus.fallar_en = {_tx(3)["tx_id"]}
+    det.outbox.reloj.avanzar(5)
+    det._barrer_outbox()
+    assert [f.published_at is not None for f in _filas(det)] == [True, True, False, False, False]
+
+    det.bus.fallar_en = set()
+    det.outbox.reloj.avanzar(10)  # segundo fallo seguido: el doble
+    det._barrer_outbox()
+    assert det.bus.publicadas() == _tx_ids(1, 2, 3, 4, 5)
+    assert [tx_id for tx_id, _ in det.bus.intentos] == _tx_ids(1, 1, 2, 3, 3, 4, 5)
+
+
+def test_un_barrido_publica_como_mucho_un_lote_y_si_queda_cola_no_espera(det):
+    det.settings = det.settings.model_copy(update={"outbox_batch_size": 2})
+    det.bus.caido = True
+    for n in range(1, 6):
+        det.process(_tx(n))
+    det.bus.caido = False
+    det.outbox.reloj.avanzar(5)
+
+    det._barrer_outbox()
+    assert det.bus.pending(ALERTAS) == 2
+    assert det.outbox.proximo_barrido == det.outbox.reloj()  # lote completo: sin espera
+    det._barrer_outbox()
+    det._barrer_outbox()
+    assert det.bus.publicadas() == _tx_ids(1, 2, 3, 4, 5)
+    # Sin cola, el siguiente vuelve al intervalo.
+    assert det.outbox.proximo_barrido == det.outbox.reloj() + 5
+
+
+def test_en_postgresql_el_barrido_bloquea_la_fila_y_otra_replica_se_la_salta():
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    sql = str(siguiente_pendiente().compile(dialect=postgresql.dialect()))
+    assert "WHERE alert_outbox.published_at IS NULL ORDER BY alert_outbox.id" in sql
+    assert sql.rstrip().endswith("FOR UPDATE SKIP LOCKED")
+    # SQLite no tiene FOR UPDATE: SQLAlchemy lo omite y la consulta funciona igual.
+    assert "FOR UPDATE" not in str(siguiente_pendiente().compile(dialect=sqlite.dialect()))
+
+
+@pytest.mark.parametrize(
+    ("campo", "valor"),
+    [("outbox_sweep_interval_seconds", 0), ("outbox_batch_size", 0),
+     ("outbox_publish_timeout_seconds", -1), ("outbox_publish_timeout_seconds", 61)],
+)
+def test_la_configuracion_del_outbox_rechaza_valores_sin_sentido(campo, valor):
+    with pytest.raises(ValidationError):
+        Settings(**{campo: valor})
+
+
+def test_la_configuracion_del_outbox_se_lee_del_entorno(monkeypatch):
+    monkeypatch.setenv("FRAUD_OUTBOX_SWEEP_INTERVAL_SECONDS", "2.5")
+    monkeypatch.setenv("FRAUD_OUTBOX_BATCH_SIZE", "7")
+    monkeypatch.setenv("FRAUD_OUTBOX_PUBLISH_TIMEOUT_SECONDS", "3")
+    settings = Settings()
+    assert (settings.outbox_sweep_interval_seconds, settings.outbox_batch_size,
+            settings.outbox_publish_timeout_seconds) == (2.5, 7, 3.0)
