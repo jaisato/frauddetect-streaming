@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -66,13 +67,64 @@ class InMemoryBus:
         return len(self._topics[topic])
 
 
-class KafkaBus:
-    """Adaptador de Kafka con confluent-kafka (import perezoso)."""
+# Maximo de message.timeout.ms en librdkafka (un int32 de milisegundos).
+_MESSAGE_TIMEOUT_MAXIMO_MS = 2_147_483_647
+# librdkafka mira cada segundo que mensajes han agotado su message.timeout.ms: quien
+# espera ese plazo mas este margen recibe siempre su veredicto (KafkaBus.publish_and_wait).
+MARGEN_DEL_VEREDICTO_SEGUNDOS = 1.5
 
-    def __init__(self, bootstrap_servers: str, group_id: str) -> None:
+
+def configuracion_del_productor(
+    bootstrap_servers: str, message_timeout_seconds: float | None = None
+) -> dict[str, Any]:
+    """Configuracion del productor de librdkafka.
+
+    `message_timeout_seconds` fija `message.timeout.ms` (en librdkafka
+    `delivery.timeout.ms` es un alias suyo, asi que no se pone): lo que puede esperar
+    un mensaje, en la cola local o en una peticion en curso, antes de darse por
+    fallido con un informe de entrega de error; despues ya no se reintenta ni se
+    entrega. None deja el de librdkafka, 300 s. Se redondea hacia arriba a
+    milisegundos para no llegar nunca a 0, que en librdkafka es infinito.
+
+    librdkafka solo exige que `message.timeout.ms` supere a `linger.ms` cuando
+    `linger.ms` se configura; aqui no se configura y, si hiciera falta, la propia
+    librdkafka lo baja. Con `request.timeout.ms` no hay restriccion: es lo que el
+    broker espera las confirmaciones de las replicas, y una peticion en curso vence
+    en el cliente con el `message.timeout.ms` de su primer mensaje (o con
+    `socket.timeout.ms`, 60 s, si es menor).
+    """
+    config: dict[str, Any] = {"bootstrap.servers": bootstrap_servers}
+    if message_timeout_seconds is not None:
+        if not 0 < message_timeout_seconds * 1000 <= _MESSAGE_TIMEOUT_MAXIMO_MS:
+            raise ValueError("message_timeout_seconds debe ser positivo (0 es infinito en "
+                             "librdkafka) y caber en message.timeout.ms")
+        config["message.timeout.ms"] = math.ceil(message_timeout_seconds * 1000)
+    return config
+
+
+class KafkaBus:
+    """Adaptador de Kafka con confluent-kafka (import perezoso).
+
+    `message_timeout_seconds`: el `message.timeout.ms` del productor (ver
+    configuracion_del_productor). Quien publica con publish_and_wait y reintenta lo
+    que no se confirma debe igualarlo a su espera: con el de librdkafka (300 s), una
+    copia que vence la espera sigue en la cola y se entrega si Kafka vuelve, ademas
+    de la del reintento. El detector lo hace; el simulador, que publica sin esperar,
+    deja el de librdkafka.
+    """
+
+    message_timeout_seconds: float | None = None
+
+    def __init__(
+        self, bootstrap_servers: str, group_id: str, *,
+        message_timeout_seconds: float | None = None,
+    ) -> None:
         from confluent_kafka import Consumer, Producer  # import perezoso
 
-        self._producer = Producer({"bootstrap.servers": bootstrap_servers})
+        self._producer = Producer(
+            configuracion_del_productor(bootstrap_servers, message_timeout_seconds)
+        )
+        self.message_timeout_seconds = message_timeout_seconds
         self._consumer_config = {
             "bootstrap.servers": bootstrap_servers,
             "group.id": group_id,
@@ -98,8 +150,12 @@ class KafkaBus:
         Para lo que no puede perderse una vez guardado el offset del mensaje de
         origen (el dead-letter) o marcado como publicado (el outbox de alertas):
         lanza DeliveryError si la entrega falla o no se confirma a tiempo. Si vence
-        el plazo, el mensaje sigue en la cola del productor y puede entregarse
-        despues: quien reintente lo publicara dos veces (al menos una vez).
+        el plazo, el mensaje sigue en la cola del productor hasta su
+        `message.timeout.ms` y puede entregarse despues: quien reintente lo
+        publicara dos veces (al menos una vez). Por eso, si `message.timeout.ms` no
+        supera el plazo, se espera hasta el veredicto de librdkafka
+        (_espera_del_veredicto): entregado o descartado, no queda nada en la cola.
+        Solo un mensaje que ya iba en camino al broker puede haber quedado escrito.
         """
         informes: list[Any] = []
 
@@ -108,7 +164,7 @@ class KafkaBus:
             informes.append(err)
 
         self._produce(topic, json.dumps(message).encode("utf-8"), al_entregar, key)
-        limite = time.monotonic() + timeout
+        limite = time.monotonic() + self._espera_del_veredicto(timeout)
         while not informes:
             restante = limite - time.monotonic()
             if restante <= 0:
@@ -116,6 +172,21 @@ class KafkaBus:
             self._producer.poll(min(restante, 0.5))
         if informes[0] is not None:
             raise DeliveryError(f"Kafka no pudo entregar el mensaje en {topic}: {informes[0]}")
+
+    def _espera_del_veredicto(self, timeout: float) -> float:
+        """Lo que publish_and_wait espera el informe de entrega.
+
+        `timeout`, salvo que el productor descarte antes lo que no se confirma
+        (`message.timeout.ms` no mayor que `timeout`). Entonces se espera hasta el
+        veredicto de librdkafka, que lo comprueba cada segundo: como mucho
+        MARGEN_DEL_VEREDICTO_SEGUNDOS mas que `message.timeout.ms`. Rendirse antes
+        dejaria la copia en la cola, de donde aun podria salir y duplicarse con el
+        reintento; y si en ese margen resulta entregada, no hay reintento.
+        """
+        plazo = self.message_timeout_seconds
+        if plazo is None or plazo > timeout:
+            return timeout
+        return max(timeout, plazo + MARGEN_DEL_VEREDICTO_SEGUNDOS)
 
     def _produce(self, topic: str, value: bytes, on_delivery: Any, key: str | None) -> None:
         try:
@@ -206,9 +277,11 @@ def _confirmar_offsets_al_perder_particiones(consumer: Any, partitions: Any) -> 
         logger.warning("No se pudieron confirmar los offsets al perder particiones: %s", exc)
 
 
-def build_bus(settings) -> MessageBus:
+def build_bus(settings, *, message_timeout_seconds: float | None = None) -> MessageBus:
+    """El bus de `settings.bus_backend`; `message_timeout_seconds`, para KafkaBus."""
     if settings.bus_backend == "memory":
         return InMemoryBus()
     if settings.bus_backend == "kafka":
-        return KafkaBus(settings.kafka_bootstrap_servers, settings.kafka_group_id)
+        return KafkaBus(settings.kafka_bootstrap_servers, settings.kafka_group_id,
+                        message_timeout_seconds=message_timeout_seconds)
     raise ValueError(f"Backend de bus desconocido: {settings.bus_backend}")

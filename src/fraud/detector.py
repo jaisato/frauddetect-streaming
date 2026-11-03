@@ -34,9 +34,33 @@ logger = logging.getLogger(__name__)
 
 # Esperas entre reintentos ante un fallo transitorio o sistemico (Redis, BD, bus).
 RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
-# Espera maxima a que Kafka confirme la entrega en el dead-letter antes de que el bus
-# guarde el offset del mensaje original.
+# Espera a que Kafka confirme la entrega en el dead-letter antes de que el bus guarde
+# el offset del mensaje original; o mas, si el productor espera mas (espera_del_dlq).
 DLQ_DELIVERY_TIMEOUT_SECONDS = 10.0
+
+
+def plazo_de_entrega(settings: Settings) -> float:
+    """El `message.timeout.ms` del productor del detector, en segundos.
+
+    Es lo que el relay espera a que Kafka confirme cada alerta. KafkaBus espera
+    ademas hasta el veredicto de librdkafka (como mucho MARGEN_DEL_VEREDICTO_SEGUNDOS
+    mas): el relay no se rinde con su copia aun en la cola, que ya no puede llegar
+    despues y duplicarse con el reintento (salvo si ya iba en camino al broker). Con
+    los 300 s de librdkafka, cada intento fallido de una caida dejaba la suya en la
+    cola y se entregaban todas al volver Kafka.
+    """
+    return settings.outbox_publish_timeout_seconds
+
+
+def espera_del_dlq(settings: Settings) -> float:
+    """Lo que espera el dead-letter la confirmacion: 10 s, o el plazo de entrega si es mayor.
+
+    Comparte productor con el relay. Esperando al menos `plazo_de_entrega`, KafkaBus
+    espera tambien el veredicto de librdkafka (entregado o descartado) y no deja una
+    copia en la cola que se entregaria despues del reinicio; con un plazo menor que
+    10 s, librdkafka da el fallo al cumplirse el plazo.
+    """
+    return max(DLQ_DELIVERY_TIMEOUT_SECONDS, plazo_de_entrega(settings))
 
 
 class InvalidMessage(ValueError):
@@ -409,7 +433,7 @@ class FraudDetector:
         if isinstance(exc, ValidationError):
             envelope["errors"] = _describe_invalid(exc)
         try:
-            self.bus.publish_and_wait(topic, envelope, DLQ_DELIVERY_TIMEOUT_SECONDS)
+            self.bus.publish_and_wait(topic, envelope, espera_del_dlq(self.settings))
         except Exception as pub_exc:  # noqa: BLE001 - se clasifica igual que el procesado
             if es_fallo_transitorio_o_sistemico(pub_exc):
                 # Dead-letter no disponible o entrega fallida o sin confirmar: no se
@@ -423,8 +447,14 @@ class FraudDetector:
                          topic, tx_id, type(pub_exc).__name__)
 
 
-def main() -> None:
+def bus_del_detector(settings: Settings) -> MessageBus:
+    """El bus del detector, con el `message.timeout.ms` de su productor en plazo_de_entrega."""
     from fraud.bus import build_bus
+
+    return build_bus(settings, message_timeout_seconds=plazo_de_entrega(settings))
+
+
+def main() -> None:
     from fraud.config import get_settings
     from fraud.db import build_session_factory
     from fraud.features import build_feature_store
@@ -439,7 +469,7 @@ def main() -> None:
     detector = FraudDetector(
         model=model,
         feature_store=build_feature_store(settings),
-        bus=build_bus(settings),
+        bus=bus_del_detector(settings),
         session_factory=build_session_factory(settings.database_url),
         settings=settings,
     )
