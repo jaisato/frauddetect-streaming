@@ -17,6 +17,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta, timezone
 
 from pydantic import ValidationError
 from sqlalchemy import exc as sa_exc
@@ -314,9 +315,16 @@ class FraudDetector:
         Una alerta sin fila es de antes del outbox, de POST /score con
         FRAUD_SCORE_API_PUBLICA_ALERTAS=false o de una API de una version que aun no
         encolaba (durante un despliegue): si su transaccion vuelve a llegar, tambien
-        tiene que llegar a fraud-alerts.
+        tiene que llegar a fraud-alerts. Salvo que sea mas antigua que la retencion
+        del outbox: entonces su fila pudo existir, publicarse y purgarse, y volver a
+        encolarla la publicaria otra vez.
         """
         if session.query(AlertOutbox.id).filter_by(tx_id=alert.tx_id).first():
+            return
+        if self._fila_quiza_purgada(alert):
+            logger.info("Alerta ya guardada sin mensaje en el outbox, pero anterior a la "
+                        "retencion: su fila pudo publicarse y purgarse; no se encola "
+                        "tx_id=%r", alert.tx_id)
             return
         session.add(fila_de_outbox(alert, self.settings.alerts_topic))
         try:
@@ -327,6 +335,23 @@ class FraudDetector:
         logger.info("Alerta ya guardada sin mensaje en el outbox (de antes del outbox o de "
                     "POST /score sin publicar): se encola para publicarla tx_id=%r",
                     alert.tx_id)
+
+    def _fila_quiza_purgada(self, alert: Alert) -> bool:
+        """True si la alerta es anterior a FRAUD_OUTBOX_RETENTION_HOURS (0: nunca).
+
+        Una fila se purga cuando su published_at es anterior a la retencion, y
+        published_at nunca es anterior a la alerta: si la alerta es mas reciente, su
+        fila, de haber existido, sigue ahi. Supone una retencion fija e igual en todos
+        los procesos: si se baja y despues se sube, una alerta cuya fila se purgo con
+        la corta podria volver a publicarse (los consumidores deduplican por event_id).
+        """
+        horas = self.settings.outbox_retention_hours
+        if horas <= 0 or alert.created_at is None:
+            return False
+        creada = alert.created_at
+        if creada.tzinfo is None:  # SQLite no guarda la zona: es UTC (utcnow)
+            creada = creada.replace(tzinfo=timezone.utc)
+        return creada < utcnow() - timedelta(hours=horas)
 
     def run_forever(
         self,
@@ -344,9 +369,11 @@ class FraudDetector:
             self._barrer_outbox()
 
     def _barrer_outbox(self) -> None:
-        """Barre las alertas pendientes del outbox si toca (intervalo o backoff)."""
+        """Barre las alertas pendientes del outbox si toca (intervalo o backoff) y, si
+        toca (cada hora), purga las publicadas mas antiguas que la retencion."""
         if self.publicar_alertas:
             self.outbox.barrer_si_toca(self.session_factory, self.bus, self.settings)
+            self.outbox.purgar_si_toca(self.session_factory, self.settings)
 
     def _handle(
         self,

@@ -16,6 +16,9 @@ particion, en el orden en que se publican. La entrega es al menos una vez: si el
 proceso muere entre la confirmacion de Kafka y el commit de `published_at`, o si
 llega tarde una entrega que se dio por fallida, la alerta se publica otra vez. Los
 consumidores deduplican por `event_id` (o `tx_id`, que lo determina).
+
+Las filas publicadas se conservan FRAUD_OUTBOX_RETENTION_HOURS; despues las borra
+el propio relay (`purgar_publicadas`), como mucho una vez por hora y en lotes.
 """
 
 from __future__ import annotations
@@ -24,9 +27,10 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, delete, select
 from sqlalchemy.orm import Session
 
 from fraud.bus import DeliveryError, KafkaException, MessageBus
@@ -42,6 +46,11 @@ _ESPACIO_EVENT_ID = uuid.UUID("14e420e1-3a48-47fd-8531-d0488ef6e34e")
 # Espera maxima entre barridos mientras Kafka no confirma las entregas.
 ESPERA_MAXIMA_SEGUNDOS = 60.0
 _LONGITUD_ERROR = 500  # la de AlertOutbox.last_error
+# Purga de las filas publicadas: como mucho una vez por hora, cada vez como mucho
+# LOTES_POR_PURGA transacciones de LOTE_DE_PURGA filas (unas decenas de ms cada una).
+PURGA_CADA_SEGUNDOS = 3600.0
+LOTE_DE_PURGA = 1000
+LOTES_POR_PURGA = 10
 
 
 def event_id_de_alerta(tx_id: str) -> str:
@@ -160,6 +169,48 @@ def publicar_pendientes(
     return publicadas
 
 
+def publicadas_antes_de(antes_de: datetime, lote: int) -> Select:
+    """Hasta `lote` filas publicadas antes de `antes_de`, las mas antiguas primero.
+
+    Recorre el indice parcial de las publicadas (db.INDICE_DE_PURGA). En PostgreSQL,
+    FOR UPDATE SKIP LOCKED: dos replicas que purgan a la vez se reparten las filas en
+    lugar de esperarse. Una pendiente (published_at nulo) nunca entra, y los barridos
+    solo bloquean pendientes: purga y barridos no se esperan nunca.
+    """
+    return (
+        select(AlertOutbox.id)
+        .where(AlertOutbox.published_at.is_not(None), AlertOutbox.published_at < antes_de)
+        .order_by(AlertOutbox.published_at)
+        .limit(lote)
+        .with_for_update(skip_locked=True)
+    )
+
+
+def purgar_publicadas(
+    session_factory: Callable[[], Session], *, antes_de: datetime, lote: int, lotes: int
+) -> int:
+    """Borra las filas publicadas antes de `antes_de`; devuelve cuantas.
+
+    Como mucho `lotes` transacciones; en cada una se bloquean hasta `lote` filas
+    (publicadas_antes_de) y se borran por id. Dos sentencias en lugar de un DELETE
+    con subconsulta: la subconsulta con LIMIT se evalua una sola vez y se borra
+    exactamente lo bloqueado. Si llena todos los lotes puede quedar mas.
+    """
+    borradas = 0
+    for _ in range(lotes):
+        with session_factory() as session:
+            ids = session.scalars(publicadas_antes_de(antes_de, lote)).all()
+            if ids:
+                borradas += session.execute(
+                    delete(AlertOutbox).where(AlertOutbox.id.in_(ids)),
+                    execution_options={"synchronize_session": False},
+                ).rowcount
+            session.commit()
+        if len(ids) < lote:
+            break
+    return borradas
+
+
 def espera_tras_fallos(intervalo: float, fallos: int) -> float:
     """Backoff exponencial: el intervalo y el doble con cada fallo seguido, con tope.
 
@@ -189,6 +240,8 @@ class RelayOutbox:
         # El primer barrido, en cuanto se pueda: publica lo que quedo pendiente antes
         # del arranque (una caida entre el commit y la entrega, por ejemplo).
         self.proximo_barrido = 0.0
+        # La primera purga, tambien al arrancar; despues, cada PURGA_CADA_SEGUNDOS.
+        self.proxima_purga = 0.0
 
     @property
     def sano(self) -> bool:
@@ -256,3 +309,36 @@ class RelayOutbox:
         quiza_quede_cola = publicadas >= settings.outbox_batch_size or self.reloj() >= plazo
         self.proximo_barrido = self.reloj() + (0.0 if quiza_quede_cola else intervalo)
         return publicadas
+
+    def purgar_si_toca(
+        self, session_factory: Callable[[], Session], settings: Settings
+    ) -> None:
+        """Purga las filas publicadas hace mas de FRAUD_OUTBOX_RETENTION_HOURS, si toca.
+
+        Con 0 horas no purga nunca. Si no, como mucho cada PURGA_CADA_SEGUNDOS, salvo
+        que la anterior llenara todos sus lotes: entonces sigue en el proximo barrido
+        (tras FRAUD_OUTBOX_SWEEP_INTERVAL_SECONDS), sin retener el consumo de golpe.
+        """
+        if settings.outbox_retention_hours > 0 and self.reloj() >= self.proxima_purga:
+            self.purgar(session_factory, settings)
+
+    def purgar(self, session_factory: Callable[[], Session], settings: Settings) -> int:
+        """Una purga: nunca relanza, como el barrido; un fallo se registra y espera."""
+        antes_de = utcnow() - timedelta(hours=settings.outbox_retention_hours)
+        try:
+            borradas = purgar_publicadas(session_factory, antes_de=antes_de,
+                                         lote=LOTE_DE_PURGA, lotes=LOTES_POR_PURGA)
+        except Exception as exc:  # noqa: BLE001 - purgar es mantenimiento: no para nada
+            self.proxima_purga = self.reloj() + PURGA_CADA_SEGUNDOS
+            logger.error("Outbox: no se pudieron purgar las alertas publicadas (%s en %s); "
+                         "reintento en %g s", type(exc).__name__, origen(exc),
+                         PURGA_CADA_SEGUNDOS)
+            return 0
+        quiza_quede = borradas >= LOTE_DE_PURGA * LOTES_POR_PURGA
+        espera = settings.outbox_sweep_interval_seconds if quiza_quede else PURGA_CADA_SEGUNDOS
+        self.proxima_purga = self.reloj() + espera
+        if borradas:
+            logger.info("Outbox: purgadas %d alertas publicadas antes de %s%s", borradas,
+                        antes_de.isoformat(timespec="seconds"),
+                        "; puede quedar mas: sigue en el proximo barrido" if quiza_quede else "")
+        return borradas

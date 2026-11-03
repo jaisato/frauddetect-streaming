@@ -6,18 +6,32 @@ en conftest.py): sin ella se saltan.
 
 import threading
 import time
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy import exc as sa_exc
+from sqlalchemy.engine import make_url
 
 from fraud.bus import InMemoryBus
 from fraud.config import Settings
-from fraud.db import LONGITUD_CARD_ID, AlertOutbox, build_session_factory, utcnow
+from fraud.db import (
+    INDICE_DE_PURGA,
+    LONGITUD_CARD_ID,
+    Alert,
+    AlertOutbox,
+    build_session_factory,
+    utcnow,
+)
 from fraud.detector import FraudDetector
 from fraud.features import InMemoryFeatureStore
 from fraud.model import load
-from fraud.outbox import event_id_de_alerta
+from fraud.outbox import (
+    event_id_de_alerta,
+    publicadas_antes_de,
+    purgar_publicadas,
+    siguiente_pendiente,
+)
 from fraud.simulator import BASE_TS
 
 # alert_outbox tal como la creaba create_all cuando la clave era el tx_id (PR #11).
@@ -71,15 +85,61 @@ def _claves(factory):
         return session.scalars(select(AlertOutbox.message_key).order_by(AlertOutbox.id)).all()
 
 
-def test_sqlite_arranca_sobre_la_tabla_de_antes_y_conserva_sus_filas(tmp_path):
+class _InspectorQueLlegaTarde:
+    """has_index responde que falta las `n` primeras veces, como a una replica que miro
+    el catalogo justo antes de que otra creara el indice."""
+
+    def __init__(self, n):
+        self.respuestas = [False] * n
+
+    def __call__(self, bind):
+        real = inspect(bind)
+        respuestas = self.respuestas
+
+        class _Inspector:
+            def has_index(self, tabla, nombre):
+                return respuestas.pop(0) if respuestas else real.has_index(tabla, nombre)
+
+        return _Inspector()
+
+
+def test_si_otra_replica_crea_el_indice_a_la_vez_el_arranque_sigue(tmp_path, monkeypatch):
+    url = f"sqlite:///{tmp_path}/carrera.db"
+    build_session_factory(url)  # la otra replica: tabla e indice ya creados
+    # Esta miro antes y lo intenta crear tambien: el CREATE choca con el que ya existe.
+    monkeypatch.setattr("fraud.db.inspect", _InspectorQueLlegaTarde(2))
+    monkeypatch.setattr("fraud.db.CreateIndex", lambda indice, if_not_exists: text(
+        f"CREATE INDEX {INDICE_DE_PURGA} ON alert_outbox (published_at)"))
+    build_session_factory(url)  # al ver que ya existe, sigue
+
+
+def test_si_no_se_puede_crear_el_indice_el_arranque_falla(tmp_path, monkeypatch):
+    url = f"sqlite:///{tmp_path}/sin_indice.db"
+    _crear_tabla_de_antes(url).dispose()
+    monkeypatch.setattr("fraud.db.CreateIndex", lambda indice, if_not_exists: text(
+        "CREATE INDEX ix_imposible ON tabla_que_no_existe (x)"))
+    with pytest.raises(sa_exc.OperationalError, match="tabla_que_no_existe"):
+        build_session_factory(url)
+
+
+def test_sqlite_arranca_sobre_la_tabla_de_antes_y_conserva_sus_filas(tmp_path, caplog):
     # SQLite no aplica la longitud de VARCHAR: no hay nada que ampliar.
     url = f"sqlite:///{tmp_path}/antes.db"
-    _crear_tabla_de_antes(url).dispose()
-    factory = build_session_factory(url)
+    antes = _crear_tabla_de_antes(url)
+    assert not inspect(antes).has_index("alert_outbox", INDICE_DE_PURGA)
+    with caplog.at_level("INFO", logger="fraud.db"):
+        factory = build_session_factory(url)
+    assert f"creado el indice {INDICE_DE_PURGA}" in caplog.text
+    assert inspect(antes).has_index("alert_outbox", INDICE_DE_PURGA)
     with factory() as session:
         session.add(AlertOutbox(**_fila("tx-nueva", "c" * LONGITUD_CARD_ID)))
         session.commit()
     assert _claves(factory) == [TX_DE_ANTES, "c" * LONGITUD_CARD_ID]
+    caplog.clear()
+    with caplog.at_level("INFO", logger="fraud.db"):
+        build_session_factory(url)  # idempotente
+    assert "creado" not in caplog.text
+    antes.dispose()
 
 
 def test_postgresql_amplia_la_clave_de_la_tabla_de_antes_una_sola_vez(postgres_url, caplog):
@@ -204,3 +264,141 @@ def test_postgresql_una_alerta_de_un_card_id_de_40_caracteres_se_guarda_y_se_pub
         TX_DE_ANTES, "00000000-0000-0000-0000-00000000a002"]
     assert _claves(det.session_factory) == [TX_DE_ANTES, card_id]
     det.session_factory.kw["bind"].dispose()
+
+
+def _indice_de_purga(engine):
+    with engine.connect() as conn:
+        return conn.scalar(text("SELECT indexdef FROM pg_indexes WHERE schemaname = "
+                                "current_schema() AND indexname = :n"), {"n": INDICE_DE_PURGA})
+
+
+def test_postgresql_crea_el_indice_de_purga_en_la_tabla_de_antes_y_la_purga_lo_usa(
+    postgres_url, caplog
+):
+    antes = _crear_tabla_de_antes(postgres_url)
+    assert _indice_de_purga(antes) is None
+    with caplog.at_level("INFO", logger="fraud.db"):
+        factory = build_session_factory(postgres_url)
+    assert f"creado el indice {INDICE_DE_PURGA}" in caplog.text
+    assert _indice_de_purga(antes).endswith("(published_at) WHERE (published_at IS NOT NULL)")
+    caplog.clear()
+    with caplog.at_level("INFO", logger="fraud.db"):
+        build_session_factory(postgres_url).kw["bind"].dispose()
+    assert "creado" not in caplog.text  # idempotente
+
+    # La consulta de la purga puede ir por el indice (con pocas filas el planificador
+    # prefiere recorrer la tabla: se le quita esa opcion para comprobarlo).
+    consulta = publicadas_antes_de(utcnow(), 1000).compile(
+        dialect=antes.dialect, compile_kwargs={"render_postcompile": True})
+    with antes.connect() as conn:
+        conn.execute(text("SET enable_seqscan = off"))
+        plan = "\n".join(conn.exec_driver_sql(f"EXPLAIN {consulta}", consulta.params).scalars())
+    assert INDICE_DE_PURGA in plan
+    factory.kw["bind"].dispose()
+    antes.dispose()
+
+
+def _con_lock_timeout(postgres_url, milisegundos):
+    """Fabrica de sesiones que falla si espera un bloqueo mas de `milisegundos`."""
+    url = make_url(postgres_url)
+    opciones = f"{url.query['options']} -clock_timeout={milisegundos}"
+    return build_session_factory(
+        url.update_query_dict({"options": opciones}).render_as_string(hide_password=False))
+
+
+def test_postgresql_purgas_y_barridos_de_varias_replicas_no_se_esperan(postgres_url):
+    factory = build_session_factory(postgres_url)
+    hace_200_h = utcnow() - timedelta(hours=200)
+    with factory() as session:
+        for n in range(1, 7):  # 1-4 publicadas hace 200 h; 5 y 6 pendientes (la 5, antigua)
+            fila = AlertOutbox(**_fila(f"tx-{n}", f"card-{n}"))
+            if n <= 5:
+                fila.created_at = hace_200_h
+            if n <= 4:
+                fila.attempts, fila.published_at = 1, hace_200_h
+            session.add(fila)
+        session.commit()
+    antes_de = utcnow() - timedelta(hours=168)
+
+    # Otra replica, a mitad de su purga, tiene bloqueadas las dos publicadas mas antiguas,
+    # y un barrido tiene bloqueada la pendiente mas antigua mientras espera a Kafka.
+    otra_purga, barrido = factory(), factory()
+    assert len(otra_purga.scalars(publicadas_antes_de(antes_de, 2)).all()) == 2
+    assert barrido.scalars(siguiente_pendiente()).first().tx_id == "tx-5"
+
+    # Con lock_timeout de 300 ms, esperar cualquiera de esos bloqueos haria fallar.
+    rapida = _con_lock_timeout(postgres_url, 300)
+    assert purgar_publicadas(rapida, antes_de=antes_de, lote=10, lotes=3) == 2
+    with rapida() as session:
+        # Un barrido de otra replica no espera a ninguno: se salta la pendiente que
+        # tiene el barrido en curso y toma la siguiente.
+        assert session.scalars(siguiente_pendiente()).first().tx_id == "tx-6"
+        session.rollback()
+    otra_purga.rollback()
+    barrido.rollback()
+    otra_purga.close()
+    barrido.close()
+
+    # Liberadas, se purgan las otras dos publicadas; las pendientes nunca.
+    assert purgar_publicadas(rapida, antes_de=antes_de, lote=10, lotes=3) == 2
+    with factory() as session:
+        assert session.scalars(select(AlertOutbox.tx_id).order_by(AlertOutbox.id)).all() == [
+            "tx-5", "tx-6"]
+    for fabrica in (factory, rapida):
+        fabrica.kw["bind"].dispose()
+
+
+def test_postgresql_el_indice_tambien_espera_el_bloqueo_poco(postgres_url, bloqueos_breves):
+    bloqueos_breves.setattr("fraud.db.INTENTOS_DE_BLOQUEO", 2)
+    antes = _crear_tabla_de_antes(postgres_url)
+    with antes.begin() as conn:  # la clave ya ancha: solo falta el indice
+        conn.execute(text("ALTER TABLE alert_outbox ALTER COLUMN message_key TYPE VARCHAR(40)"))
+    retencion = _Retencion(antes, soltar_en=10)
+    inicio = time.monotonic()
+    try:
+        with pytest.raises(sa_exc.OperationalError, match="lock timeout"):
+            build_session_factory(postgres_url)
+        assert time.monotonic() - inicio < 5
+    finally:
+        retencion.temporizador.cancel()
+        retencion.soltar()
+    assert _indice_de_purga(antes) is None
+    build_session_factory(postgres_url).kw["bind"].dispose()
+    assert _indice_de_purga(antes) is not None
+    antes.dispose()
+
+
+def test_postgresql_varias_replicas_que_arrancan_a_la_vez_sobre_la_tabla_de_antes(
+    postgres_url,
+):
+    """La API y el detector (o varias replicas) ajustan el esquema a la vez sin fallar."""
+    antes = _crear_tabla_de_antes(postgres_url)
+    Alert.__table__.create(antes)  # en produccion ya existe: create_all no la crea
+    with antes.begin() as conn:  # filas, para que construir el indice lleve un rato
+        conn.execute(text(
+            "INSERT INTO alert_outbox (event_id, tx_id, topic, message_key, payload,"
+            " created_at, attempts, published_at)"
+            " SELECT md5(g::text)::uuid::text, 'tx-' || g, 'fraud-alerts', 'card-' || g,"
+            " '{}'::json, now(), 1, now() FROM generate_series(1, 50000) g"))
+    replicas = 4
+    barrera = threading.Barrier(replicas)
+    fabricas, errores = [], []
+
+    def arrancar():
+        barrera.wait()
+        try:
+            fabricas.append(build_session_factory(postgres_url))
+        except Exception as exc:  # noqa: BLE001 - se comprueba abajo
+            errores.append(exc)
+
+    hilos = [threading.Thread(target=arrancar) for _ in range(replicas)]
+    for hilo in hilos:
+        hilo.start()
+    for hilo in hilos:
+        hilo.join(60)
+    assert errores == [] and len(fabricas) == replicas
+    assert _longitud_de_la_clave(antes) == LONGITUD_CARD_ID
+    assert _indice_de_purga(antes) is not None
+    for fabrica in fabricas:
+        fabrica.kw["bind"].dispose()
+    antes.dispose()

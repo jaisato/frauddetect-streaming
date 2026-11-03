@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     # alerta, y las publica el relay del detector (la API no conecta con Kafka).
     # False: se guardan sin publicar, salvo que su transaccion llegue por Kafka.
     score_api_publica_alertas: bool = True
+    # Horas que se conservan las filas ya publicadas del outbox como registro de lo
+    # enviado; el relay borra las mas antiguas como mucho una vez por hora. 0 = siempre.
+    # Hasta 100 anos: mas, la fecha de corte ya no cabria en un datetime.
+    outbox_retention_hours: float = Field(default=168.0, ge=0, le=100 * 365 * 24)
 
     # Feature store online: "memory" | "redis"
     feature_store_backend: str = "memory"

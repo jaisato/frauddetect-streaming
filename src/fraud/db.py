@@ -21,12 +21,14 @@ from sqlalchemy import (
     Integer,
     String,
     create_engine,
+    inspect,
     text,
 )
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateIndex
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,9 @@ ESPERA_DE_BLOQUEO = "2s"
 INTENTOS_DE_BLOQUEO = 10
 PAUSA_ENTRE_INTENTOS_SEGUNDOS = (0.5, 2.0)
 _LOCK_NOT_AVAILABLE = "55P03"  # SQLSTATE de PostgreSQL al vencer lock_timeout
+# Indice de las filas publicadas del outbox, por fecha de publicacion: la purga
+# (fraud.outbox.purgar_publicadas) encuentra las mas antiguas sin recorrer la tabla.
+INDICE_DE_PURGA = "ix_alert_outbox_publicadas"
 
 
 class Base(DeclarativeBase):
@@ -85,7 +90,8 @@ class AlertOutbox(Base):
     Se inserta en la misma transaccion que su `Alert`, con el mensaje exacto que se
     publicara y su clave; el relay (`fraud.outbox`) lo publica y solo marca
     `published_at` cuando Kafka confirma la entrega. `published_at` nulo = pendiente.
-    Las filas publicadas se conservan como registro de lo enviado.
+    Las filas publicadas se conservan como registro de lo enviado durante
+    FRAUD_OUTBOX_RETENTION_HOURS; despues las purga el relay.
     """
 
     __tablename__ = "alert_outbox"
@@ -97,6 +103,14 @@ class AlertOutbox(Base):
             "id",
             postgresql_where=text("published_at IS NULL"),
             sqlite_where=text("published_at IS NULL"),
+        ),
+        # Las publicadas, por fecha de publicacion, para la purga. En una tabla de
+        # antes de la purga lo crea ajustar_esquema.
+        Index(
+            INDICE_DE_PURGA,
+            "published_at",
+            postgresql_where=text("published_at IS NOT NULL"),
+            sqlite_where=text("published_at IS NOT NULL"),
         ),
     )
 
@@ -148,6 +162,7 @@ def ajustar_esquema(engine: Engine) -> None:
     reinicia el que falla).
     """
     _ampliar_clave_del_outbox(engine)
+    _crear_indice_de_purga(engine)
 
 
 def _con_reintentos_de_bloqueo(engine: Engine, ajuste: Callable[[Connection], Any], que: str):
@@ -174,6 +189,40 @@ def _con_reintentos_de_bloqueo(engine: Engine, ajuste: Callable[[Connection], An
                            "transaccion; intento %d de %d, el siguiente en %.1f s",
                            que, intento, INTENTOS_DE_BLOQUEO, pausa)
             time.sleep(pausa)
+
+
+def _crear_indice_de_purga(engine: Engine) -> None:
+    """Crea el indice de la purga en una tabla alert_outbox de antes de la purga.
+
+    Solo si el catalogo dice que falta, con CREATE INDEX IF NOT EXISTS (PostgreSQL y
+    SQLite). En PostgreSQL, construirlo bloquea las escrituras en la tabla mientras
+    dura: milisegundos con las filas de unos dias; con muchas mas, se puede crear
+    antes a mano con CREATE INDEX CONCURRENTLY y el mismo nombre. El bloqueo se
+    espera como el del ALTER (_con_reintentos_de_bloqueo). Si otra replica lo crea a
+    la vez, la que pierde la carrera falla al registrarlo en el catalogo: si el
+    indice ya existe, se sigue.
+    """
+    if inspect(engine).has_index("alert_outbox", INDICE_DE_PURGA):
+        return
+    try:
+        creado = _con_reintentos_de_bloqueo(engine, _crear_indice,
+                                            f"crear el indice {INDICE_DE_PURGA}")
+    except sa_exc.DBAPIError:
+        if not inspect(engine).has_index("alert_outbox", INDICE_DE_PURGA):
+            raise
+        return
+    if creado:
+        logger.info("Esquema: creado el indice %s de alert_outbox para la purga",
+                    INDICE_DE_PURGA)
+
+
+def _crear_indice(conn: Connection) -> bool:
+    """Crea el indice de la purga si falta (lo mira otra vez: pudo crearlo otra replica)."""
+    if inspect(conn).has_index("alert_outbox", INDICE_DE_PURGA):
+        return False
+    (indice,) = [i for i in AlertOutbox.__table__.indexes if i.name == INDICE_DE_PURGA]
+    conn.execute(CreateIndex(indice, if_not_exists=True))
+    return True
 
 
 def _ampliar_clave_del_outbox(engine: Engine) -> None:
