@@ -47,6 +47,18 @@ def test_alertas_persistidas_y_consultables(client):
     assert detail["card_id"] == alert["card_id"]
 
 
+def test_score_persiste_la_alerta_sin_fila_en_el_outbox(client):
+    """POST /score no publica en fraud-alerts: su alerta no pasa por el outbox."""
+    from sqlalchemy import func, select
+
+    from fraud.db import Alert, AlertOutbox
+
+    assert client.post("/score", json=FRAUD_TX).json()["is_alert"] is True
+    with client.app.state.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Alert)) == 1
+        assert session.scalar(select(func.count()).select_from(AlertOutbox)) == 0
+
+
 def test_filtros_de_alertas(client):
     client.post("/score", json=FRAUD_TX)
     resp = client.get("/alerts", params={"card_id": "card-api-1", "min_score": 0.8})

@@ -1,5 +1,5 @@
 """Servicio detector: consume transacciones, calcula features online, puntua
-con el modelo y persiste/publica alertas.
+con el modelo y persiste/publica alertas (outbox transaccional, `fraud.outbox`).
 
 Es el nucleo del sistema y esta desacoplado de la infraestructura: recibe el
 bus, el feature store y la sesion de BD ya construidos (inyeccion de
@@ -11,10 +11,9 @@ from __future__ import annotations
 import errno
 import functools
 import logging
-import os
 import socket
 import time
-import traceback
+import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -25,9 +24,11 @@ from sqlalchemy.exc import IntegrityError
 
 from fraud.bus import DeliveryError, KafkaException, MessageBus
 from fraud.config import Settings
-from fraud.db import Alert
+from fraud.db import Alert, AlertOutbox, utcnow
 from fraud.domain import Transaction
 from fraud.features import FeatureStore, build_vector, reasons
+from fraud.logging_conf import origen
+from fraud.outbox import RelayOutbox, fila_de_outbox
 
 logger = logging.getLogger(__name__)
 
@@ -172,20 +173,6 @@ def es_fallo_transitorio_o_sistemico(exc: BaseException) -> bool:
     return False
 
 
-def _origen(exc: BaseException) -> str:
-    """Fichero:linea del codigo propio mas interno por el que paso la excepcion.
-
-    Senala donde fallo sin registrar el mensaje de la excepcion, que puede llevar
-    valores de la transaccion (los parametros SQL de un DataError, por ejemplo).
-    """
-    frames = traceback.extract_tb(exc.__traceback__)
-    propios = [f for f in frames if f"{os.sep}fraud{os.sep}" in f.filename]
-    if not frames:
-        return "?"
-    frame = (propios or frames)[-1]
-    return f"{os.path.basename(frame.filename)}:{frame.lineno}"
-
-
 @dataclass(frozen=True)
 class ScoringOutcome:
     tx_id: str
@@ -202,12 +189,18 @@ class FraudDetector:
         bus: MessageBus,
         session_factory,
         settings: Settings,
+        *,
+        publicar_alertas: bool = True,
     ) -> None:
         self.model = model
         self.feature_store = feature_store
         self.bus = bus
         self.session_factory = session_factory
         self.settings = settings
+        # False: las alertas solo se persisten, sin fila en el outbox ni publicacion
+        # (el detector embebido de la API para POST /score).
+        self.publicar_alertas = publicar_alertas
+        self.outbox = RelayOutbox()
         # Mensajes descartados desde el arranque, por motivo ("invalid", "permanent").
         # El detector no expone metricas: el total sale en el log de cada descarte.
         self.descartados: Counter[str] = Counter()
@@ -224,48 +217,75 @@ class FraudDetector:
 
         if is_alert:
             why = reasons(tx, online)
-            # Kafka entrega al menos una vez: una transaccion repetida no vuelve a
-            # publicar en fraud-alerts una alerta que ya se persistio y publico.
+            # Kafka entrega al menos una vez: una transaccion repetida no crea otra
+            # alerta ni otra fila de outbox (idempotencia por tx_id).
             if self._persist_alert(tx, score, why):
-                # Asincrona: el bus guarda el offset sin esperar a que Kafka confirme
-                # la entrega (limitacion documentada en el README, «Fallos al
-                # procesar un mensaje»).
-                self.bus.publish(
-                    self.settings.alerts_topic,
-                    {"tx_id": tx.tx_id, "card_id": tx.card_id, "score": round(score, 4),
-                     "reasons": why},
-                )
                 logger.warning(
                     "ALERTA fraude %.3f tarjeta=%s razones=%s", score, tx.card_id, why
                 )
+            if self.publicar_alertas:
+                # Con la transaccion ya confirmada, se publica al momento; tambien
+                # una fila que siguiera pendiente si la transaccion es una reentrega.
+                # Nunca relanza: si Kafka no confirma, la alerta sigue en el outbox,
+                # el bus guarda el offset y la publica un barrido posterior.
+                self.outbox.tras_alerta(self.session_factory, self.bus, self.settings)
             return ScoringOutcome(tx.tx_id, round(score, 4), True, why)
         return ScoringOutcome(tx.tx_id, round(score, 4), False, [])
 
     def _persist_alert(self, tx: Transaction, score: float, why: list[str]) -> bool:
-        """Guarda la alerta; False si ya existia una para el mismo ``tx_id``."""
+        """Guarda la alerta y, en la misma transaccion, su mensaje en el outbox.
+
+        False si ya existia una alerta para el mismo ``tx_id``: ni otra alerta ni
+        otra fila de outbox. Si falla cualquiera de las dos inserciones no queda
+        ninguna, y el fallo se clasifica como cualquier otro del procesado.
+        """
         with self.session_factory() as session:
             exists = session.query(Alert).filter_by(tx_id=tx.tx_id).first()
             if exists:
+                if self.publicar_alertas:
+                    self._encolar_si_falta(session, exists)
                 return False
-            session.add(
-                Alert(
-                    card_id=tx.card_id,
-                    tx_id=tx.tx_id,
-                    amount=tx.amount,
-                    country=tx.country,
-                    merchant_category=tx.merchant_category,
-                    score=round(score, 4),
-                    reasons=why,
-                )
+            alert = Alert(
+                # Explicitos (no los de la columna) para que el mensaje los lleve.
+                id=str(uuid.uuid4()),
+                created_at=utcnow(),
+                card_id=tx.card_id,
+                tx_id=tx.tx_id,
+                amount=tx.amount,
+                country=tx.country,
+                merchant_category=tx.merchant_category,
+                score=round(score, 4),
+                reasons=why,
             )
+            session.add(alert)
+            if self.publicar_alertas:
+                session.add(fila_de_outbox(alert, self.settings.alerts_topic))
             try:
                 session.commit()
             except IntegrityError:
                 # Otro proceso (API /score o detector) inserto el mismo tx_id entre la
-                # consulta y el commit: la alerta ya existe, no es un error.
+                # consulta y el commit: la alerta (y, si la escribio un detector, su
+                # fila de outbox) ya existe, no es un error.
                 session.rollback()
                 return False
         return True
+
+    def _encolar_si_falta(self, session, alert: Alert) -> None:
+        """Da su fila de outbox a una alerta ya guardada que no la tiene.
+
+        La guardo POST /score, que no publica, o es de antes del outbox; si su
+        transaccion llega por Kafka, tambien tiene que llegar a fraud-alerts.
+        """
+        if session.query(AlertOutbox.id).filter_by(tx_id=alert.tx_id).first():
+            return
+        session.add(fila_de_outbox(alert, self.settings.alerts_topic))
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()  # otro detector se la dio a la vez
+            return
+        logger.info("Alerta ya guardada sin mensaje en el outbox (POST /score o anterior al "
+                    "outbox): se encola para publicarla tx_id=%r", alert.tx_id)
 
     def run_forever(
         self,
@@ -273,8 +293,19 @@ class FraudDetector:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         logger.info("Detector arrancado (umbral=%.2f)", self.settings.alert_threshold)
-        for payload in self.bus.consume(self.settings.transactions_topic):
+        # El primer barrido del outbox, antes de consumir: alertas que quedaron sin
+        # publicar antes del arranque.
+        self._barrer_outbox()
+        for payload in self.bus.consume(
+            self.settings.transactions_topic, on_idle=self._barrer_outbox
+        ):
             self._handle(payload, retry_delays, sleep)
+            self._barrer_outbox()
+
+    def _barrer_outbox(self) -> None:
+        """Barre las alertas pendientes del outbox si toca (intervalo o backoff)."""
+        if self.publicar_alertas:
+            self.outbox.barrer_si_toca(self.session_factory, self.bus, self.settings)
 
     def _handle(
         self,
@@ -302,7 +333,8 @@ class FraudDetector:
 
         Los mensajes descartados (invalidos o permanentes) se publican en el
         topico dead-letter si FRAUD_DLQ_TOPIC esta definido, y su offset solo se
-        guarda cuando Kafka confirma esa entrega.
+        guarda cuando Kafka confirma esa entrega. En cambio, que Kafka no confirme
+        una alerta no hace fallar el procesado: ya esta en el outbox (fraud.outbox).
         """
         raw_id = payload.get("tx_id") if isinstance(payload, dict) else None
         # Viene del payload sin validar: se acota a la longitud de un tx_id valido y
@@ -328,7 +360,7 @@ class FraudDetector:
                     self.descartados["permanent"] += 1
                     logger.error("Fallo permanente procesando tx_id=%r (%s en %s): mensaje "
                                  "descartado (%d desde el arranque)", tx_id,
-                                 type(exc).__name__, _origen(exc),
+                                 type(exc).__name__, origen(exc),
                                  self.descartados["permanent"])
                     self._enviar_a_dlq(payload, tx_id, "permanent", exc)
                     return

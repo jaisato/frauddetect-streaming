@@ -11,14 +11,14 @@ Sistema de **detección de fraude con tarjeta en tiempo real**: las transaccione
 - **Simulador realista** (`fraud.simulator`): clientes con perfiles de gasto propios y dos patrones de fraude inyectados — ráfagas de *card testing* (6-10 compras en segundos) y compras nocturnas de importe anómalo desde el extranjero en comercios de alto riesgo.
 - **Feature store online** (`fraud.features`): por cada transacción calcula nº de transacciones y suma en la última hora, segundos desde la anterior, ratio sobre el importe medio histórico y si el país es inusual. Backends: memoria (tests) o **Redis** (estado compartido entre réplicas).
 - **Modelo ML sin *training/serving skew***: el dataset de entrenamiento se construye pasando el flujo simulado **por el mismo feature store** que usa producción → las features de entrenamiento e inferencia son idénticas por construcción.
-- **Detector** (`fraud.detector`): consume del topic `transactions`, puntúa y, sobre el umbral configurable, **persiste la alerta con explicación** (`importe_anomalo(x12 sobre su media)`, `rafaga_transacciones(7 en 1h)`, `pais_inusual(NG)`, `horario_nocturno`…) y la publica en `fraud-alerts` (idempotente por `tx_id`).
+- **Detector** (`fraud.detector`): consume del topic `transactions`, puntúa y, sobre el umbral configurable, **persiste la alerta con explicación** (`importe_anomalo(x12 sobre su media)`, `rafaga_transacciones(7 en 1h)`, `pais_inusual(NG)`, `horario_nocturno`…) y la publica en `fraud-alerts` con un **outbox transaccional** (`fraud.outbox`): la alerta y su mensaje se guardan en la misma transacción y el mensaje solo se da por publicado cuando Kafka confirma la entrega (idempotente por `tx_id`; al menos una vez en el tópico).
 - **API de operación** (`fraud.api`): `GET /alerts` (filtros por tarjeta y score), `GET /alerts/{id}`, `GET /stats` (top tarjetas), `POST /score` (scoring bajo demanda) y `GET /model/info`.
 
 ## 🏗️ Arquitectura
 
 ```
- simulador ──▶ Kafka [transactions] ──▶ detector ──┬─▶ PostgreSQL (alertas + razones)
- (perfiles                                │        ├─▶ Kafka [fraud-alerts] ─▶ (SIEM/notificador)
+ simulador ──▶ Kafka [transactions] ──▶ detector ──┬─▶ PostgreSQL (alertas + razones + outbox)
+ (perfiles                                │        ├─▶ Kafka [fraud-alerts] (desde el outbox) ─▶ (SIEM/notificador)
   + fraude                                ▼        │
   inyectado)                     Redis feature store│  (estado online por tarjeta)
                                                     │
@@ -66,6 +66,9 @@ Sin Docker (backends en memoria): `make install && make run`.
 | `FRAUD_DATABASE_URL` | `sqlite:///./data/fraud.db` | PostgreSQL en Docker |
 | `FRAUD_ALERT_THRESHOLD` | `0.80` | Umbral de alerta (trade-off precisión/recall) |
 | `FRAUD_DLQ_TOPIC` | *(vacía)* | Tópico dead-letter para los mensajes que el detector descarta (inválidos o con un fallo permanente). Vacía = solo se descartan |
+| `FRAUD_OUTBOX_SWEEP_INTERVAL_SECONDS` | `5` | Intervalo entre barridos de las alertas pendientes del outbox; tras un fallo de Kafka se dobla con cada fallo seguido, hasta 60 s (o el propio intervalo, si es mayor) |
+| `FRAUD_OUTBOX_BATCH_SIZE` | `100` | Alertas pendientes que publica como mucho cada barrido (si llena el lote, el siguiente no espera) |
+| `FRAUD_OUTBOX_PUBLISH_TIMEOUT_SECONDS` | `10` | Espera máxima a que Kafka confirme la entrega de cada alerta (60 como mucho). Es también el plazo de cada barrido, que pasado ese tiempo no empieza otra fila: un barrido no bloquea el consumo más de unas dos veces este valor, lejos de `max.poll.interval.ms` (300 s) |
 | `FRAUD_SIMULATOR_RATE_TPS` | `5.0` | Ritmo del simulador |
 
 ## ✅ Tests automatizados
@@ -74,7 +77,7 @@ Sin Docker (backends en memoria): `make install && make run`.
 make install && make test
 ```
 
-Cobertura: simulador (reproducibilidad, proporción de fraude, orden temporal), feature store (ventana de 1 h, primera transacción, país inusual, vector canónico, razones), modelo (**gate de calidad: AUC > 0.90 y AP > 0.5**, `ensure_model` idempotente) y **detector end-to-end con bus en memoria**: el tráfico normal produce < 10 % de alertas, un episodio de fraude inyectado dispara alerta con persistencia y razones, idempotencia por `tx_id`, tolerancia a campos extra, clasificación de fallos (transitorios o sistémicos frente a permanentes) y dead-letter con confirmación de entrega. API completa incluida. Sin Kafka/Redis/Postgres en tests: suite en ~1 s.
+Cobertura: simulador (reproducibilidad, proporción de fraude, orden temporal), feature store (ventana de 1 h, primera transacción, país inusual, vector canónico, razones), modelo (**gate de calidad: AUC > 0.90 y AP > 0.5**, `ensure_model` idempotente) y **detector end-to-end con bus en memoria**: el tráfico normal produce < 10 % de alertas, un episodio de fraude inyectado dispara alerta con persistencia y razones, idempotencia por `tx_id`, tolerancia a campos extra, clasificación de fallos (transitorios o sistémicos frente a permanentes), dead-letter con confirmación de entrega y **outbox de alertas** (escritura atómica de alerta y mensaje, `published_at` solo tras la confirmación de Kafka, reintento con backoff tras un fallo, caída entre el commit y la entrega, reentregas sin duplicados, orden de creación y lotes). API completa incluida. Sin Kafka/Redis/Postgres en tests: suite en ~1 s.
 
 ## 🔁 CI/CD (GitHub Actions)
 
@@ -90,6 +93,7 @@ Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Re
 - ***Ports & adapters* en serio**: `MessageBus` y `FeatureStore` son protocolos; los tests ejercitan el detector real de punta a punta en memoria. Cambiar Kafka por RabbitMQ o Redis Streams es un adaptador nuevo, no un rediseño.
 - **Mismas features en train y serve**: la matriz de entrenamiento se genera atravesando el feature store online → elimina la principal causa de degradación de modelos de fraude en producción.
 - **Alertas explicadas**: el analista recibe *por qué* (reglas legibles) además del score — requisito habitual de cumplimiento en banca.
+- **Outbox transaccional para `fraud-alerts`**: ninguna alerta de una transacción consumida se queda sin publicar, aunque Kafka caiga o el proceso muera justo después del commit. El relay va dentro del detector (sin servicio nuevo) y publica al momento o en barridos con backoff. Detalle en [Publicación de alertas](#publicación-de-alertas-outbox-transaccional).
 - **Idempotencia por `tx_id`** y fallos clasificados: un mensaje inválido o con un fallo permanente se registra y se descarta (o va al dead-letter) sin parar la partición; un fallo transitorio o sistémico (infraestructura caída, esquema de la BD sin migrar, Redis que rechaza las escrituras) se reintenta y, si persiste, para el detector sin confirmar el offset. Detalle en [Fallos al procesar un mensaje](#fallos-al-procesar-un-mensaje).
 
 ## 🗺️ Posibles extensiones
@@ -115,7 +119,39 @@ Antes todo lo que no era de validación se reintentaba y se relanzaba: un fallo 
 
 Con `FRAUD_DLQ_TOPIC` definido, cada mensaje descartado (inválido o permanente) se publica en ese tópico como `{"source_topic", "reason": "invalid" | "permanent", "error_type", "errors" (solo inválidos), "payload"}`, con el payload original. El offset del mensaje original solo se guarda cuando Kafka confirma la entrega en el dead-letter (espera de 10 s como mucho): si la entrega falla, no se confirma a tiempo o el dead-letter no está disponible, se trata como fallo transitorio, el mensaje no se confirma y se reentrega tras el reinicio. Por eso la entrega al dead-letter es al menos una vez: un reinicio puede dejar un mensaje repetido en él. Los mensajes que no son JSON los descarta antes el bus y no llegan al dead-letter. Los Kafka de los dos compose tienen activa la auto-creación de tópicos; en otro clúster crea el tópico antes.
 
-Limitación conocida: las alertas a `fraud-alerts` se publican de forma asíncrona y el offset se guarda sin esperar a que Kafka confirme su entrega. Si la entrega falla después (queda en el log como «No se pudo entregar un mensaje a Kafka»), la alerta está en PostgreSQL pero no en el tópico, y una reentrega no la republica porque ya existe (idempotencia por `tx_id`). Esperar la confirmación tampoco bastaría: el reintento encontraría la alerta en la BD y no la volvería a publicar. Arreglarlo pide un outbox (guardar la alerta como pendiente de publicar, marcarla al confirmarse la entrega y republicar las pendientes), que cambia el esquema de la BD y el diseño del bus; queda pendiente.
+Que Kafka no confirme la entrega de una **alerta** no entra en esta tabla: la alerta ya está guardada en el outbox, así que el offset se guarda igual y la publica un barrido posterior (ver la sección siguiente).
+
+### Publicación de alertas (outbox transaccional)
+
+Antes, la alerta se publicaba de forma asíncrona después de guardarla: si la entrega fallaba o el proceso moría tras el commit, la alerta quedaba en PostgreSQL pero no en `fraud-alerts`, y una reentrega no la republicaba porque ya existía. Ahora (`fraud/outbox.py`):
+
+1. **Escritura atómica.** El detector guarda la alerta (`alerts`) y su mensaje exacto (`alert_outbox`) en la misma transacción: quedan las dos filas o ninguna. Si esa escritura falla, se trata como cualquier otro fallo del procesado (tabla anterior). Una transacción reentregada no crea otra alerta ni otra fila; si la alerta que encuentra no tenía fila (la guardó `POST /score` o es de antes del outbox), se la crea para que también se publique. La tabla la crea `create_all` al arrancar, sin migraciones; las alertas anteriores al despliegue no tienen fila y solo se publican si su transacción se vuelve a consumir.
+2. **Relay dentro del detector**, en el mismo hilo que el consumidor y sin servicio nuevo. Publica las filas pendientes en orden de creación (`id`), cada una en su transacción: la bloquea, la publica con clave `tx_id` esperando el informe de entrega de Kafka y solo entonces marca `published_at`. Si una falla, anota `attempts`, `last_attempt_at` y `last_error` y se detiene: ninguna adelanta a la que falló. Se ejecuta:
+   - justo después del commit de cada alerta, si no hay fallos recientes (milisegundos con Kafka sano; esa espera solo la pagan las transacciones que generan alerta);
+   - en barridos al arrancar (lo que quedó pendiente de una caída), tras cada mensaje y en los `poll()` vacíos, cada `FRAUD_OUTBOX_SWEEP_INTERVAL_SECONDS` y con `FRAUD_OUTBOX_BATCH_SIZE` filas como mucho; si llena el lote, el siguiente barrido no espera.
+
+   Pasados `FRAUD_OUTBOX_PUBLISH_TIMEOUT_SECONDS` un barrido no empieza otra fila (el resto, en el siguiente), así que, aunque Kafka confirme muy despacio, no retiene el consumo más de unas dos veces ese tiempo.
+3. **Kafka caído: el detector sigue consumiendo.** La alerta ya está a salvo en PostgreSQL, así que no poder publicarla no es motivo para parar (al contrario que el dead-letter, cuyo mensaje solo existe en Kafka y por eso sí para el detector). Tras el primer fallo deja de publicar al momento, porque cada intento bloquearía el consumo hasta `FRAUD_OUTBOX_PUBLISH_TIMEOUT_SECONDS`, y los barridos se espacian: el intervalo y el doble con cada fallo seguido, hasta 60 s. Las alertas se acumulan como pendientes y salen en orden en el primer barrido que funcione. Un fallo de la BD durante un barrido tampoco para el detector (se reintenta igual); guardar la alerta, en cambio, sigue la política de la tabla anterior.
+4. **Varias réplicas.** En PostgreSQL la fila se toma con `SELECT … FOR UPDATE SKIP LOCKED`: dos detectores que barren a la vez se reparten las pendientes en lugar de publicar las mismas. El orden se mantiene dentro de cada réplica; entre réplicas no hay orden global. SQLite (desarrollo) no bloquea filas: con varias réplicas sobre el mismo fichero una alerta podría publicarse dos veces.
+
+**Entrega al menos una vez.** Una alerta puede llegar repetida a `fraud-alerts` si el proceso muere entre la confirmación de Kafka y el commit de `published_at`, y también tras una caída de Kafka: cada intento que vence el plazo deja su copia en la cola local del productor, que se entrega si Kafka vuelve antes de `message.timeout.ms` (5 min por defecto en librdkafka). **Los consumidores de `fraud-alerts` deben deduplicar por `event_id`** (UUID estable derivado del `tx_id`) o por el propio `tx_id`, que además es la clave del mensaje.
+
+El mensaje es compatible con el anterior: los mismos campos y tres nuevos (`event_id`, `alert_id` —el de `GET /alerts/{id}`— y `created_at`):
+
+```json
+{"tx_id": "…", "card_id": "card-00042", "score": 0.97,
+ "reasons": ["importe_anomalo(x11.3 sobre su media)", "pais_inusual(RO)"],
+ "event_id": "c9bee9c7-0b57-53f5-a136-9a1c7cdf0011", "alert_id": "…",
+ "created_at": "2026-11-03T09:25:20.426010+00:00"}
+```
+
+Para ver las alertas pendientes de publicar (en producción, con `-f docker-compose.prod.yml`):
+
+```bash
+docker compose exec postgres psql -U fraud -d fraud -c "SELECT id, tx_id, created_at, attempts, last_attempt_at, last_error FROM alert_outbox WHERE published_at IS NULL ORDER BY id;"
+```
+
+Las filas publicadas se conservan como registro de lo enviado; se pueden purgar con `DELETE FROM alert_outbox WHERE published_at < now() - interval '30 days';`. Una fila que Kafka rechazara siempre bloquearía las posteriores (no debería ocurrir: el mensaje es pequeño y de forma fija); se vería en `last_error` y en el log («Outbox: no se pudo publicar…») y habría que resolverla a mano. Las alertas de `POST /score` se guardan pero, como antes, no se publican (la API no conecta con Kafka y no les escribe fila), salvo que su transacción llegue después por Kafka: entonces el detector les crea la fila y salen como las demás.
 
 ### Actualizaciones concurrentes
 
