@@ -332,7 +332,7 @@ def test_el_outbox_solo_marca_la_alerta_publicada_si_kafka_confirma_la_entrega(
     assert consumer.stored == [primero]
     fila = _fila_del_outbox(det)
     assert producer.produced == [("fraud-alerts", fila.payload)]
-    assert producer.keys == [_ALERTA["tx_id"]]
+    assert producer.keys == [_ALERTA["card_id"]]
     assert (fila.published_at is not None) is publicada
     assert fila.attempts == 1
     assert (fila.last_error is None) is publicada

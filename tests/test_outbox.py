@@ -10,13 +10,14 @@ from sqlalchemy import func, select
 
 from fraud.bus import DeliveryError, InMemoryBus
 from fraud.config import Settings
-from fraud.db import Alert, AlertOutbox
+from fraud.db import LONGITUD_CARD_ID, Alert, AlertOutbox, utcnow
 from fraud.detector import FraudDetector
 from fraud.domain import Transaction
 from fraud.outbox import (
     RelayOutbox,
     espera_tras_fallos,
     event_id_de_alerta,
+    fila_de_outbox,
     siguiente_pendiente,
 )
 from fraud.simulator import BASE_TS
@@ -102,11 +103,11 @@ def test_la_alerta_y_su_mensaje_se_guardan_juntos_y_se_publican_al_momento(det):
     with det.session_factory() as session:
         alerta = session.scalars(select(Alert)).one()
     (fila,) = _filas(det)
-    assert (fila.tx_id, fila.topic, fila.message_key) == (alerta.tx_id, ALERTAS, alerta.tx_id)
+    assert (fila.tx_id, fila.topic, fila.message_key) == (alerta.tx_id, ALERTAS, alerta.card_id)
     assert fila.event_id == event_id_de_alerta(alerta.tx_id)
     assert fila.published_at is not None and fila.attempts == 1 and fila.last_error is None
-    # Se publica el mensaje exacto de la fila, con clave tx_id.
-    assert det.bus.intentos == [(alerta.tx_id, alerta.tx_id)]
+    # Se publica el mensaje exacto de la fila, con clave card_id.
+    assert det.bus.intentos == [(alerta.tx_id, alerta.card_id)]
     (mensaje,) = list(det.bus.consume(ALERTAS))
     assert mensaje == fila.payload
     # Compatible con los consumidores de antes: los mismos campos con los mismos valores.
@@ -125,6 +126,57 @@ def test_el_event_id_es_estable_por_tx_id():
     assert uuid.UUID(event_id_de_alerta(tx_id)).version == 5
     # Fijado: si cambiara, los consumidores dejarian de deduplicar las republicaciones.
     assert event_id_de_alerta(tx_id) == "c9bee9c7-0b57-53f5-a136-9a1c7cdf0011"
+
+
+def test_las_alertas_de_una_tarjeta_comparten_clave_y_cada_una_tiene_su_event_id(det):
+    """Clave card_id: las alertas de una tarjeta van a la misma particion, en orden."""
+    tarjetas = ["card-a", "card-a", "card-b"]
+    for n, card_id in zip((1, 2, 3), tarjetas, strict=True):
+        det.process(dict(_tx(n), card_id=card_id))
+    assert det.bus.intentos == list(zip(_tx_ids(1, 2, 3), tarjetas, strict=True))
+    # Para deduplicar nada cambia: el event_id sigue saliendo del tx_id.
+    assert [(f.message_key, f.event_id) for f in _filas(det)] == [
+        (card_id, event_id_de_alerta(tx_id))
+        for card_id, tx_id in zip(tarjetas, _tx_ids(1, 2, 3), strict=True)
+    ]
+
+
+def _alerta_con_fila_de_antes(det, n):
+    """Alerta con su fila pendiente tal como la escribia la version anterior: clave tx_id."""
+    tx = Transaction(**_tx(n))
+    with det.session_factory() as session:
+        alerta = Alert(id=str(uuid.uuid4()), created_at=utcnow(), card_id=tx.card_id,
+                       tx_id=tx.tx_id, amount=tx.amount, country=tx.country,
+                       merchant_category=tx.merchant_category, score=0.99, reasons=[])
+        session.add(alerta)
+        session.add(fila_de_outbox(alerta, ALERTAS))
+        session.flush()
+        session.scalars(select(AlertOutbox)).one().message_key = tx.tx_id
+        session.commit()
+
+
+def test_una_fila_pendiente_de_antes_sale_con_la_clave_con_la_que_se_escribio(det):
+    _alerta_con_fila_de_antes(det, 1)
+    det.process(_tx(2))  # se publica al momento, empezando por la pendiente mas antigua
+    assert det.bus.intentos == [(_tx(1)["tx_id"], _tx(1)["tx_id"]),
+                                (_tx(2)["tx_id"], _tx(2)["card_id"])]
+    assert det.bus.publicadas() == _tx_ids(1, 2)
+
+
+def test_un_card_id_del_ancho_maximo_va_entero_en_la_clave(det):
+    card_id = "c" * LONGITUD_CARD_ID
+    det.process(dict(_tx(1), card_id=card_id))
+    assert _filas(det)[0].message_key == card_id
+    assert det.bus.intentos == [(_tx(1)["tx_id"], card_id)]
+
+
+def test_la_clave_del_outbox_tiene_el_ancho_de_un_card_id():
+    """El mismo en la transaccion, la alerta y la clave: ni se trunca ni se rechaza."""
+    (ancho,) = [m.max_length for m in Transaction.model_fields["card_id"].metadata
+                if hasattr(m, "max_length")]
+    assert ancho == LONGITUD_CARD_ID
+    assert Alert.__table__.c.card_id.type.length == LONGITUD_CARD_ID
+    assert AlertOutbox.__table__.c.message_key.type.length == LONGITUD_CARD_ID
 
 
 def test_si_falla_la_insercion_en_el_outbox_no_queda_la_alerta(det):

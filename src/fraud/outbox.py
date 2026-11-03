@@ -9,10 +9,11 @@ cuando: justo tras cada alerta si no hay fallos y, ademas, en barridos periodico
 backoff exponencial mientras Kafka no confirme. Si el detector encuentra ya guardada
 una alerta sin fila (la guardo POST /score, o es de antes del outbox), se la crea.
 
-La entrega es al menos una vez: si el proceso muere entre la confirmacion de Kafka
-y el commit de `published_at`, o si llega tarde una entrega que se dio por fallida,
-la alerta se publica otra vez. Los consumidores deduplican por `event_id` (o
-`tx_id`, que lo determina).
+La clave del mensaje es el card_id: las alertas de una tarjeta van a la misma
+particion, en el orden en que se publican. La entrega es al menos una vez: si el
+proceso muere entre la confirmacion de Kafka y el commit de `published_at`, o si
+llega tarde una entrega que se dio por fallida, la alerta se publica otra vez. Los
+consumidores deduplican por `event_id` (o `tx_id`, que lo determina).
 """
 
 from __future__ import annotations
@@ -65,15 +66,17 @@ def mensaje_de_alerta(alert: Alert) -> dict[str, Any]:
 def fila_de_outbox(alert: Alert, topic: str) -> AlertOutbox:
     """Fila del outbox de una alerta que ya lleva id y created_at.
 
-    Va en la misma sesion (y transaccion) que la alerta; la clave del mensaje en
-    Kafka es el tx_id. El created_at de la fila es el de su entrada en el outbox.
+    Va en la misma sesion (y transaccion) que la alerta. La clave del mensaje en
+    Kafka es el card_id, para que las alertas de cada tarjeta lleguen en orden dentro
+    de su particion; el event_id, para deduplicar, sigue saliendo del tx_id. El
+    created_at de la fila es el de su entrada en el outbox.
     """
     mensaje = mensaje_de_alerta(alert)
     return AlertOutbox(
         event_id=mensaje["event_id"],
         tx_id=alert.tx_id,
         topic=topic,
-        message_key=alert.tx_id,
+        message_key=alert.card_id,
         payload=mensaje,
         attempts=0,
     )
@@ -127,8 +130,9 @@ def publicar_pendientes(
 ) -> int:
     """Publica en orden de creacion hasta `limite` filas pendientes; devuelve cuantas.
 
-    Cada fila va en su propia transaccion: se bloquea, se publica esperando el
-    informe de entrega de Kafka (como mucho `timeout` s) y solo entonces se marca
+    Cada fila va en su propia transaccion: se bloquea, se publica con la clave con la
+    que se escribio (el card_id; el tx_id en las de antes) esperando el informe de
+    entrega de Kafka (como mucho `timeout` s) y solo entonces se marca
     `published_at`. Si la publicacion falla, se anotan el intento y el error en la
     fila y se lanza ErrorDePublicacion: las siguientes no se intentan, para que
     ninguna adelante a la que fallo. Los errores de la BD se propagan tal cual.
