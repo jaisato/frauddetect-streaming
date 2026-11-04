@@ -81,7 +81,7 @@ make install && make test
 
 Cobertura: simulador (reproducibilidad, proporción de fraude, orden temporal), feature store (ventana de 1 h, primera transacción, país inusual, vector canónico, razones), modelo (**gate de calidad: AUC > 0.90 y AP > 0.5**, `ensure_model` idempotente) y **detector end-to-end con bus en memoria**: el tráfico normal produce < 10 % de alertas, un episodio de fraude inyectado dispara alerta con persistencia y razones, idempotencia por `tx_id`, tolerancia a campos extra, clasificación de fallos (transitorios o sistémicos frente a permanentes), dead-letter con confirmación de entrega y **outbox de alertas** (escritura atómica de alerta y mensaje, `published_at` solo tras la confirmación de Kafka, reintento con backoff tras un fallo, caída entre el commit y la entrega, reentregas sin duplicados, orden de creación y lotes, clave `card_id` y filas pendientes de antes con su clave, alertas de `POST /score` que publica el relay del detector sin que la API toque Kafka ni se dupliquen al llegar por Kafka, `message.timeout.ms` del productor del detector, purga por lotes de las publicadas antiguas sin tocar las pendientes). API completa incluida. Sin Kafka/Redis/Postgres en tests: suite en ~1 s.
 
-Las pruebas del esquema sobre una tabla de la versión anterior y de la purga con varias réplicas también tienen variante PostgreSQL (`tests/test_db.py`): se ejecutan si `FRAUD_TEST_POSTGRES_URL` apunta a una base de datos desechable (cada prueba usa un esquema propio y lo borra) y, si no, se saltan:
+Las pruebas del esquema sobre una tabla de la versión anterior y de la purga con varias réplicas también tienen variante PostgreSQL (`tests/test_db.py`): se ejecutan si `FRAUD_TEST_POSTGRES_URL` apunta a una base de datos desechable (cada prueba usa un esquema propio y lo borra) y, si no, se saltan (en GitHub las ejecuta el job `postgres` de `ci.yml`, con un servicio `postgres:16-alpine`):
 
 ```bash
 docker run -d --rm --name fraud-pg-tests -e POSTGRES_PASSWORD=fraud -p 127.0.0.1:55440:5432 postgres:16-alpine
@@ -90,7 +90,7 @@ FRAUD_TEST_POSTGRES_URL=postgresql+psycopg://postgres:fraud@127.0.0.1:55440/post
 
 ## 🔁 CI/CD (GitHub Actions)
 
-- **`ci.yml`**: en cada push/PR invoca el workflow reutilizable [`python-ci`](https://github.com/jaisato/.github/blob/main/.github/workflows/python-ci.yml) de `jaisato/.github`: `ruff` + `pytest` + build Docker de validación. El fichero solo contiene las entradas propias del repo (versión de Python, comando de instalación, flags).
+- **`ci.yml`**: en cada push/PR invoca el workflow reutilizable [`python-ci`](https://github.com/jaisato/.github/blob/main/.github/workflows/python-ci.yml) de `jaisato/.github`: `ruff` + `pytest` + build Docker de validación. El fichero contiene las entradas propias del repo (versión de Python, comando de instalación, flags) y un job propio, `postgres`, que levanta `postgres:16-alpine` como servicio y ejecuta solo `tests/test_db.py` con `FRAUD_TEST_POSTGRES_URL`: las pruebas de PostgreSQL que el `pytest` del reutilizable se salta (alrededor de un minuto).
 - **`deploy.yml`** (tag `vX.Y.Z`): build+push a **GHCR** → túnel **WireGuard** → SSH al VPS netcup → `deploy.sh` (pull, up, smoke test `/health`, rollback automático). **Una sola imagen** para `api`, `detector`, `trainer` y `simulator` (distinto comando).
 
 ## 🏭 Despliegue a producción (VPS netcup + VPN)
