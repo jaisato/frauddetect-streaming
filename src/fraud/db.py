@@ -204,8 +204,9 @@ def _turno_para_el_esquema(engine: Engine, espera_segundos: float) -> Iterator[N
     sin turno (sus reintentos), y los demas esperan detras, como mucho
     `espera_segundos` (FRAUD_SCHEMA_TURN_TIMEOUT_SECONDS; 120 s si no se configura):
     pasado ese tiempo, el arranque falla y Compose lo reintenta. Con 0 se espera sin
-    limite, tambien detras de un proceso que el servidor aun no ha visto morir. SQLite
-    (un solo proceso) no necesita nada.
+    limite (la transaccion del turno pone lock_timeout a 0, aunque el rol, la base de
+    datos o la conexion traigan otro), tambien detras de un proceso que el servidor aun
+    no ha visto morir. SQLite (un solo proceso) no necesita nada.
     """
     if engine.dialect.name != "postgresql":
         yield
@@ -216,12 +217,12 @@ def _turno_para_el_esquema(engine: Engine, espera_segundos: float) -> Iterator[N
             tope = f"como mucho {espera_segundos:g} s" if espera_segundos else "sin limite"
             logger.info("Esquema: otro proceso lo esta creando o ajustando; se espera a que "
                         "termine (%s)", tope)
-            if espera_segundos:
-                # lock_timeout tambien vence los bloqueos consultivos. En milisegundos
-                # enteros, nunca el texto del entorno tal cual; como poco 1 ('0ms' seria
-                # sin limite).
-                milisegundos = max(1, round(espera_segundos * 1000))
-                conn.execute(text(f"SET LOCAL lock_timeout = '{milisegundos}ms'"))
+            # lock_timeout tambien vence los bloqueos consultivos. En milisegundos enteros,
+            # nunca el texto del entorno tal cual: como poco 1 si hay tope, y 0 (sin
+            # limite) si no, que tambien quita el que traigan el rol, la base de datos o
+            # la conexion (options=-clock_timeout=...).
+            milisegundos = max(1, round(espera_segundos * 1000)) if espera_segundos else 0
+            conn.execute(text(f"SET LOCAL lock_timeout = '{milisegundos}ms'"))
             conn.execute(text("SELECT pg_advisory_xact_lock(:clave)"), clave)
         yield
 

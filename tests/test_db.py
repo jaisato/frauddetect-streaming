@@ -356,12 +356,16 @@ def test_postgresql_crea_el_indice_de_purga_en_la_tabla_de_antes_y_la_purga_lo_u
     antes.dispose()
 
 
-def _con_lock_timeout(postgres_url, milisegundos):
-    """Fabrica de sesiones que falla si espera un bloqueo mas de `milisegundos`."""
+def _url_con_lock_timeout(postgres_url, milisegundos):
+    """La URL con lock_timeout en la conexion: lo que espere un bloqueo mas de eso falla."""
     url = make_url(postgres_url)
     opciones = f"{url.query['options']} -clock_timeout={milisegundos}"
-    return build_session_factory(
-        url.update_query_dict({"options": opciones}).render_as_string(hide_password=False))
+    return url.update_query_dict({"options": opciones}).render_as_string(hide_password=False)
+
+
+def _con_lock_timeout(postgres_url, milisegundos):
+    """Fabrica de sesiones que falla si espera un bloqueo mas de `milisegundos`."""
+    return build_session_factory(_url_con_lock_timeout(postgres_url, milisegundos))
 
 
 def test_postgresql_purgas_y_barridos_de_varias_replicas_no_se_esperan(postgres_url):
@@ -578,14 +582,14 @@ class _SentenciasDeLosArranques:
 @pytest.mark.parametrize(
     ("opciones", "tope", "lock_timeout"),
     [({}, "como mucho 120 s", ["SET LOCAL lock_timeout = '120000ms'"]),
-     ({"schema_turn_timeout_seconds": 0}, "sin limite", [])],
+     ({"schema_turn_timeout_seconds": 0}, "sin limite", ["SET LOCAL lock_timeout = '0ms'"])],
     ids=["120 s por defecto", "0: sin limite"],
 )
 def test_postgresql_la_espera_del_turno_es_de_120_s_salvo_que_se_configure_otra(
     postgres_url, caplog, opciones, tope, lock_timeout
 ):
-    """La espera es el lock_timeout de la transaccion del turno; con 0 no se fija ninguno
-    y el arranque entra cuando el otro suelta el turno, tarde lo que tarde."""
+    """La espera es el lock_timeout de la transaccion del turno; con 0 se quita (0 = sin
+    limite) y el arranque entra cuando el otro suelta el turno, tarde lo que tarde."""
     admin = create_engine(postgres_url)
     sentencias = _SentenciasDeLosArranques(admin)
     otro = _OtroArranque(admin, soltar_en=15)
@@ -603,6 +607,31 @@ def test_postgresql_la_espera_del_turno_es_de_120_s_salvo_que_se_configure_otra(
     assert f"se espera a que termine ({tope})" in caplog.text
     antes = sentencias.antes_de_esperar_el_turno()
     assert [s for s in antes if "lock_timeout" in s] == lock_timeout
+    assert _tablas_e_indices(admin)[0] == {"alerts", "alert_outbox"}
+    arranque.cerrar()
+    admin.dispose()
+
+
+def test_postgresql_sin_limite_se_espera_aunque_la_conexion_traiga_un_lock_timeout(
+    postgres_url,
+):
+    """Con 0, el turno quita el lock_timeout que traiga la conexion (o el rol, o la base de
+    datos): si otro tiene el turno mas tiempo que ese, el arranque sigue esperando."""
+    admin = create_engine(postgres_url)
+    otro = _OtroArranque(admin, soltar_en=15)
+    try:
+        arranque = _ArranquesALaVez(_url_con_lock_timeout(postgres_url, 300), 1,
+                                    schema_turn_timeout_seconds=0)
+        otro.esperar_a_que_esperen(1)
+        time.sleep(1)  # mas que los 300 ms de la conexion: sigue esperando
+        otro.soltar()
+        fabricas, errores = arranque.esperar()
+    finally:
+        otro.temporizador.cancel()
+        otro.soltar()
+    assert errores == [] and len(fabricas) == 1
+    with fabricas[0].kw["bind"].connect() as conn:  # fuera del turno, el de la conexion
+        assert conn.scalar(text("SHOW lock_timeout")) == "300ms"
     assert _tablas_e_indices(admin)[0] == {"alerts", "alert_outbox"}
     arranque.cerrar()
     admin.dispose()
