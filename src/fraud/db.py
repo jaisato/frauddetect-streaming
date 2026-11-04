@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,19 @@ ESPERA_DE_BLOQUEO = "2s"
 INTENTOS_DE_BLOQUEO = 10
 PAUSA_ENTRE_INTENTOS_SEGUNDOS = (0.5, 2.0)
 _LOCK_NOT_AVAILABLE = "55P03"  # SQLSTATE de PostgreSQL al vencer lock_timeout
+# Turno para el esquema (_turno_para_el_esquema): en PostgreSQL, un proceso crea y
+# ajusta el esquema al arrancar bajo un bloqueo consultivo, para que dos arranques a
+# la vez (la API y el detector en el primer `docker compose up`) se pongan en fila en
+# lugar de chocar en create_all. La clave sale de un nombre, y no de un numero
+# cualquiera, para no coincidir con la de otra aplicacion en la misma base de datos.
+CLAVE_DEL_TURNO_PARA_EL_ESQUEMA = int.from_bytes(
+    hashlib.sha256(b"frauddetect-streaming:esquema").digest()[:8], "big", signed=True)
+# Lo que un arranque espera, como mucho, a que otro termine su turno. Un turno normal
+# dura milisegundos; el peor caso son los dos ajustes de ajustar_esquema agotando sus
+# reintentos (2 x INTENTOS_DE_BLOQUEO x (ESPERA_DE_BLOQUEO + pausa) ~ 80 s). Si vence,
+# el arranque falla (Compose lo reintenta) en lugar de quedarse colgado detras de un
+# proceso que el servidor aun no ha visto morir.
+ESPERA_A_OTRO_ARRANQUE = "120s"
 # Indice de las filas publicadas del outbox, por fecha de publicacion: la purga
 # (fraud.outbox.purgar_publicadas) encuentra las mas antiguas sin recorrer la tabla.
 INDICE_DE_PURGA = "ix_alert_outbox_publicadas"
@@ -146,9 +161,51 @@ def build_session_factory(database_url: str):
         # veria una BD vacia ("no such table"). Una unica conexion compartida.
         engine_kwargs["poolclass"] = StaticPool
     engine = create_engine(database_url, connect_args=connect_args, **engine_kwargs)
-    Base.metadata.create_all(engine)
-    ajustar_esquema(engine)
+    with _turno_para_el_esquema(engine):
+        Base.metadata.create_all(engine)
+        ajustar_esquema(engine)
     return sessionmaker(bind=engine, expire_on_commit=False)
+
+
+@contextmanager
+def _turno_para_el_esquema(engine: Engine) -> Iterator[None]:
+    """Pone en fila los procesos que crean y ajustan el esquema a la vez (PostgreSQL).
+
+    `create_all` mira que tablas faltan y despues las crea: dos procesos que arrancan
+    a la vez sobre una base de datos vacia (la API y el detector en el primer
+    `docker compose up`) la ven vacia los dos y el segundo falla al registrar en el
+    catalogo la tabla o el indice que el primero acaba de crear (`UniqueViolation` en
+    pg_type o pg_class, `DuplicateTable`). Aqui cada proceso toma antes un bloqueo
+    consultivo (pg_advisory_xact_lock, con una clave fija de esta aplicacion): el
+    segundo entra cuando el primero ha terminado, commit incluido, ve el esquema ya
+    creado y ajustado y no hace nada. Si esta libre (lo normal) cuesta una consulta.
+
+    El bloqueo es de transaccion, en una conexion propia cuya transaccion dura todo el
+    turno y no hace nada mas: create_all y cada ajuste de ajustar_esquema van en las
+    suyas, por otras conexiones del pool, y asi cada ajuste conserva su lock_timeout y
+    sus reintentos (_con_reintentos_de_bloqueo), que necesitan una transaccion por
+    intento. De transaccion y no de sesion para que se suelte solo al acabar esta,
+    tambien si el turno falla: uno de sesion sobreviviria al rollback con el que el
+    pool recicla la conexion y dejaria a los demas arranques esperando para siempre.
+
+    No hay interbloqueo: las transacciones de la aplicacion nunca piden este bloqueo,
+    y quien lo espera no retiene nada mas. Si quien lo tiene espera el bloqueo de una
+    tabla que retiene una transaccion de la aplicacion, la espera lo que esperaria
+    sin turno (sus reintentos), y los demas esperan detras, como mucho
+    ESPERA_A_OTRO_ARRANQUE; pasado ese tiempo, el arranque falla y Compose lo
+    reintenta. SQLite (un solo proceso) no necesita nada.
+    """
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    with engine.begin() as conn:
+        clave = {"clave": CLAVE_DEL_TURNO_PARA_EL_ESQUEMA}
+        if not conn.scalar(text("SELECT pg_try_advisory_xact_lock(:clave)"), clave):
+            logger.info("Esquema: otro proceso lo esta creando o ajustando; se espera a que "
+                        "termine (como mucho %s)", ESPERA_A_OTRO_ARRANQUE)
+            conn.execute(text(f"SET LOCAL lock_timeout = '{ESPERA_A_OTRO_ARRANQUE}'"))
+            conn.execute(text("SELECT pg_advisory_xact_lock(:clave)"), clave)
+        yield
 
 
 def ajustar_esquema(engine: Engine) -> None:
@@ -156,10 +213,10 @@ def ajustar_esquema(engine: Engine) -> None:
 
     `create_all` crea las tablas que faltan (con sus indices), pero nunca altera una
     que ya existe. Cada ajuste mira antes el catalogo, sin bloquear nada, y solo
-    actua si hace falta: es idempotente, en un arranque normal no cambia nada y
-    varias replicas pueden arrancar a la vez sobre tablas ya creadas (en una BD
-    vacia, el propio create_all puede chocar con otro arranque simultaneo; Compose
-    reinicia el que falla).
+    actua si hace falta: es idempotente y en un arranque normal no cambia nada.
+    Varias replicas pueden arrancar a la vez: en PostgreSQL se turnan
+    (_turno_para_el_esquema), asi que la segunda encuentra todo hecho; y aunque no
+    se turnaran, cada ajuste tolera que otra lo haga al mismo tiempo.
     """
     _ampliar_clave_del_outbox(engine)
     _crear_indice_de_purga(engine)
@@ -198,8 +255,9 @@ def _crear_indice_de_purga(engine: Engine) -> None:
     SQLite). En PostgreSQL, construirlo bloquea las escrituras en la tabla mientras
     dura: milisegundos con las filas de unos dias; con muchas mas, se puede crear
     antes a mano con CREATE INDEX CONCURRENTLY y el mismo nombre. El bloqueo se
-    espera como el del ALTER (_con_reintentos_de_bloqueo). Si otra replica lo crea a
-    la vez, la que pierde la carrera falla al registrarlo en el catalogo: si el
+    espera como el del ALTER (_con_reintentos_de_bloqueo). Si otro lo crea a la vez
+    (ya no otro arranque, que espera su turno, pero si un CREATE INDEX CONCURRENTLY
+    a mano), el que pierde la carrera falla al registrarlo en el catalogo: si el
     indice ya existe, se sigue.
     """
     if inspect(engine).has_index("alert_outbox", INDICE_DE_PURGA):
