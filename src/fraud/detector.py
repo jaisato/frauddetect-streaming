@@ -497,7 +497,9 @@ def main() -> None:
         model=model,
         feature_store=build_feature_store(settings),
         bus=bus_del_detector(settings),
-        session_factory=build_session_factory(settings.database_url),
+        session_factory=build_session_factory(
+            settings.database_url,
+            schema_turn_timeout_seconds=settings.schema_turn_timeout_seconds),
         settings=settings,
     )
     detector.run_forever()

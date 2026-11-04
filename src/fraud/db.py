@@ -53,12 +53,13 @@ _LOCK_NOT_AVAILABLE = "55P03"  # SQLSTATE de PostgreSQL al vencer lock_timeout
 # cualquiera, para no coincidir con la de otra aplicacion en la misma base de datos.
 CLAVE_DEL_TURNO_PARA_EL_ESQUEMA = int.from_bytes(
     hashlib.sha256(b"frauddetect-streaming:esquema").digest()[:8], "big", signed=True)
-# Lo que un arranque espera, como mucho, a que otro termine su turno. Un turno normal
-# dura milisegundos; el peor caso son los dos ajustes de ajustar_esquema agotando sus
-# reintentos (2 x INTENTOS_DE_BLOQUEO x (ESPERA_DE_BLOQUEO + pausa) ~ 80 s). Si vence,
-# el arranque falla (Compose lo reintenta) en lugar de quedarse colgado detras de un
-# proceso que el servidor aun no ha visto morir.
-ESPERA_A_OTRO_ARRANQUE = "120s"
+# Lo que un arranque espera, como mucho, a que otro termine su turno, si no se configura
+# otra cosa (FRAUD_SCHEMA_TURN_TIMEOUT_SECONDS). Un turno normal dura milisegundos; el
+# peor caso son los dos ajustes de ajustar_esquema agotando sus reintentos
+# (2 x INTENTOS_DE_BLOQUEO x (ESPERA_DE_BLOQUEO + pausa) ~ 80 s). Si vence, el arranque
+# falla (Compose lo reintenta) en lugar de quedarse colgado detras de un proceso que el
+# servidor aun no ha visto morir. 0 = sin limite.
+ESPERA_A_OTRO_ARRANQUE_SEGUNDOS = 120.0
 # Indice de las filas publicadas del outbox, por fecha de publicacion: la purga
 # (fraud.outbox.purgar_publicadas) encuentra las mas antiguas sin recorrer la tabla.
 INDICE_DE_PURGA = "ix_alert_outbox_publicadas"
@@ -148,7 +149,16 @@ class AlertOutbox(Base):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-def build_session_factory(database_url: str):
+def build_session_factory(
+    database_url: str, *, schema_turn_timeout_seconds: float = ESPERA_A_OTRO_ARRANQUE_SEGUNDOS
+):
+    """Fabrica de sesiones de `database_url`, con el esquema ya creado y ajustado.
+
+    `schema_turn_timeout_seconds`: en PostgreSQL, lo que se espera como mucho a que otro
+    proceso termine de crear o ajustar el esquema (_turno_para_el_esquema); 0 = sin limite.
+    """
+    if schema_turn_timeout_seconds < 0:
+        raise ValueError("schema_turn_timeout_seconds no puede ser negativo (0 = sin limite)")
     url = make_url(database_url)
     if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:"):
         # SQLite no crea directorios: con la URL por defecto (./data/...) fallaba al arrancar
@@ -161,14 +171,14 @@ def build_session_factory(database_url: str):
         # veria una BD vacia ("no such table"). Una unica conexion compartida.
         engine_kwargs["poolclass"] = StaticPool
     engine = create_engine(database_url, connect_args=connect_args, **engine_kwargs)
-    with _turno_para_el_esquema(engine):
+    with _turno_para_el_esquema(engine, schema_turn_timeout_seconds):
         Base.metadata.create_all(engine)
         ajustar_esquema(engine)
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
 @contextmanager
-def _turno_para_el_esquema(engine: Engine) -> Iterator[None]:
+def _turno_para_el_esquema(engine: Engine, espera_segundos: float) -> Iterator[None]:
     """Pone en fila los procesos que crean y ajustan el esquema a la vez (PostgreSQL).
 
     `create_all` mira que tablas faltan y despues las crea: dos procesos que arrancan
@@ -192,8 +202,10 @@ def _turno_para_el_esquema(engine: Engine) -> Iterator[None]:
     y quien lo espera no retiene nada mas. Si quien lo tiene espera el bloqueo de una
     tabla que retiene una transaccion de la aplicacion, la espera lo que esperaria
     sin turno (sus reintentos), y los demas esperan detras, como mucho
-    ESPERA_A_OTRO_ARRANQUE; pasado ese tiempo, el arranque falla y Compose lo
-    reintenta. SQLite (un solo proceso) no necesita nada.
+    `espera_segundos` (FRAUD_SCHEMA_TURN_TIMEOUT_SECONDS; 120 s si no se configura):
+    pasado ese tiempo, el arranque falla y Compose lo reintenta. Con 0 se espera sin
+    limite, tambien detras de un proceso que el servidor aun no ha visto morir. SQLite
+    (un solo proceso) no necesita nada.
     """
     if engine.dialect.name != "postgresql":
         yield
@@ -201,9 +213,15 @@ def _turno_para_el_esquema(engine: Engine) -> Iterator[None]:
     with engine.begin() as conn:
         clave = {"clave": CLAVE_DEL_TURNO_PARA_EL_ESQUEMA}
         if not conn.scalar(text("SELECT pg_try_advisory_xact_lock(:clave)"), clave):
+            tope = f"como mucho {espera_segundos:g} s" if espera_segundos else "sin limite"
             logger.info("Esquema: otro proceso lo esta creando o ajustando; se espera a que "
-                        "termine (como mucho %s)", ESPERA_A_OTRO_ARRANQUE)
-            conn.execute(text(f"SET LOCAL lock_timeout = '{ESPERA_A_OTRO_ARRANQUE}'"))
+                        "termine (%s)", tope)
+            if espera_segundos:
+                # lock_timeout tambien vence los bloqueos consultivos. En milisegundos
+                # enteros, nunca el texto del entorno tal cual; como poco 1 ('0ms' seria
+                # sin limite).
+                milisegundos = max(1, round(espera_segundos * 1000))
+                conn.execute(text(f"SET LOCAL lock_timeout = '{milisegundos}ms'"))
             conn.execute(text("SELECT pg_advisory_xact_lock(:clave)"), clave)
         yield
 

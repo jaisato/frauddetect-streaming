@@ -9,6 +9,8 @@ import time
 from datetime import timedelta
 
 import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Engine, make_url
@@ -17,6 +19,7 @@ from fraud.bus import InMemoryBus
 from fraud.config import Settings
 from fraud.db import (
     CLAVE_DEL_TURNO_PARA_EL_ESQUEMA,
+    ESPERA_A_OTRO_ARRANQUE_SEGUNDOS,
     INDICE_DE_PURGA,
     LONGITUD_CARD_ID,
     Alert,
@@ -228,16 +231,19 @@ class _OtroArranque(_Retencion):
 
 
 class _ArranquesALaVez:
-    """`replicas` arranques a la vez, cada uno en un hilo con su motor (como procesos aparte)."""
+    """`replicas` arranques a la vez, cada uno en un hilo con su motor (como procesos aparte).
 
-    def __init__(self, url, replicas):
+    `opciones`: las de build_session_factory (schema_turn_timeout_seconds).
+    """
+
+    def __init__(self, url, replicas, **opciones):
         self.fabricas, self.errores = [], []
         barrera = threading.Barrier(replicas)
 
         def arrancar():
             barrera.wait()
             try:
-                self.fabricas.append(build_session_factory(url))
+                self.fabricas.append(build_session_factory(url, **opciones))
             except Exception as exc:  # noqa: BLE001 - lo comprueba la prueba
                 self.errores.append(exc)
 
@@ -524,10 +530,10 @@ def test_postgresql_varios_arranques_a_la_vez_sobre_el_esquema_ya_creado(
 
 
 def test_postgresql_si_otro_arranque_no_suelta_el_turno_este_falla_sin_colgarse(
-    postgres_url, monkeypatch, caplog
+    postgres_url, caplog
 ):
-    """Pasada la espera, el arranque falla (y Compose lo reintenta) en vez de colgarse."""
-    monkeypatch.setattr("fraud.db.ESPERA_A_OTRO_ARRANQUE", "200ms")
+    """Pasada la espera configurada, el arranque falla (y Compose lo reintenta) en vez de
+    colgarse."""
     admin = create_engine(postgres_url)
     otro = _OtroArranque(admin, soltar_en=10)
     inicio = time.monotonic()
@@ -535,9 +541,9 @@ def test_postgresql_si_otro_arranque_no_suelta_el_turno_este_falla_sin_colgarse(
         with caplog.at_level("INFO", logger="fraud.db"), pytest.raises(
             sa_exc.OperationalError, match="lock timeout"
         ):
-            build_session_factory(postgres_url)
+            build_session_factory(postgres_url, schema_turn_timeout_seconds=0.2)
         assert time.monotonic() - inicio < 5
-        assert "se espera a que termine (como mucho 200ms)" in caplog.text
+        assert "se espera a que termine (como mucho 0.2 s)" in caplog.text
         assert inspect(admin).get_table_names() == []  # sin turno no toco el esquema
     finally:
         otro.temporizador.cancel()
@@ -548,8 +554,63 @@ def test_postgresql_si_otro_arranque_no_suelta_el_turno_este_falla_sin_colgarse(
     admin.dispose()
 
 
+class _SentenciasDeLosArranques:
+    """Las sentencias SQL que ejecutan los arranques: las de cualquier motor menos `admin`."""
+
+    def __init__(self, admin):
+        self.admin, self.sentencias = admin, []
+        event.listen(Engine, "before_cursor_execute", self._anotar)
+
+    def _anotar(self, conn, cursor, statement, parameters, context, executemany):
+        if conn.engine is not self.admin:
+            self.sentencias.append(statement)
+
+    def cerrar(self):
+        event.remove(Engine, "before_cursor_execute", self._anotar)
+
+    def antes_de_esperar_el_turno(self):
+        """Las anteriores a ponerse a esperar el turno (SELECT pg_advisory_xact_lock)."""
+        espera = next(i for i, s in enumerate(self.sentencias)
+                      if s.startswith("SELECT pg_advisory_xact_lock"))
+        return self.sentencias[:espera]
+
+
+@pytest.mark.parametrize(
+    ("opciones", "tope", "lock_timeout"),
+    [({}, "como mucho 120 s", ["SET LOCAL lock_timeout = '120000ms'"]),
+     ({"schema_turn_timeout_seconds": 0}, "sin limite", [])],
+    ids=["120 s por defecto", "0: sin limite"],
+)
+def test_postgresql_la_espera_del_turno_es_de_120_s_salvo_que_se_configure_otra(
+    postgres_url, caplog, opciones, tope, lock_timeout
+):
+    """La espera es el lock_timeout de la transaccion del turno; con 0 no se fija ninguno
+    y el arranque entra cuando el otro suelta el turno, tarde lo que tarde."""
+    admin = create_engine(postgres_url)
+    sentencias = _SentenciasDeLosArranques(admin)
+    otro = _OtroArranque(admin, soltar_en=15)
+    try:
+        with caplog.at_level("INFO", logger="fraud.db"):
+            arranque = _ArranquesALaVez(postgres_url, 1, **opciones)
+            otro.esperar_a_que_esperen(1)
+            otro.soltar()
+            fabricas, errores = arranque.esperar()
+    finally:
+        otro.temporizador.cancel()
+        otro.soltar()
+        sentencias.cerrar()
+    assert errores == [] and len(fabricas) == 1
+    assert f"se espera a que termine ({tope})" in caplog.text
+    antes = sentencias.antes_de_esperar_el_turno()
+    assert [s for s in antes if "lock_timeout" in s] == lock_timeout
+    assert _tablas_e_indices(admin)[0] == {"alerts", "alert_outbox"}
+    arranque.cerrar()
+    admin.dispose()
+
+
 def test_sqlite_arranca_sin_pedir_turno(tmp_path):
-    """En SQLite (un solo proceso) el arranque crea el esquema sin bloqueo consultivo."""
+    """En SQLite (un solo proceso) el arranque crea el esquema sin bloqueo consultivo, se
+    configure como se configure la espera del turno."""
     sentencias = []
 
     def anotar(conn, cursor, statement, parameters, context, executemany):
@@ -558,10 +619,53 @@ def test_sqlite_arranca_sin_pedir_turno(tmp_path):
     event.listen(Engine, "before_cursor_execute", anotar)
     try:
         fichero = f"sqlite:///{tmp_path}/arranque.db"
-        for url in ("sqlite://", fichero, fichero):  # en memoria, en fichero y otra vez
-            factory = build_session_factory(url)
+        # En memoria, en fichero y otra vez; con la espera por defecto, sin limite y breve.
+        for url, opciones in (("sqlite://", {}), (fichero, {"schema_turn_timeout_seconds": 0}),
+                              (fichero, {"schema_turn_timeout_seconds": 0.2})):
+            factory = build_session_factory(url, **opciones)
             assert _tablas_e_indices(factory.kw["bind"])[0] == {"alerts", "alert_outbox"}
             factory.kw["bind"].dispose()
     finally:
         event.remove(Engine, "before_cursor_execute", anotar)
-    assert sentencias and not [s for s in sentencias if "advisory" in s]
+    assert sentencias and not [s for s in sentencias if "advisory" in s or "lock_timeout" in s]
+
+
+def test_la_espera_del_turno_se_configura_por_entorno_y_rechaza_lo_que_no_tiene_sentido(
+    monkeypatch,
+):
+    assert Settings().schema_turn_timeout_seconds == ESPERA_A_OTRO_ARRANQUE_SEGUNDOS == 120
+    monkeypatch.setenv("FRAUD_SCHEMA_TURN_TIMEOUT_SECONDS", "0")
+    assert Settings().schema_turn_timeout_seconds == 0
+    # Negativa, infinita, NaN o mas que el maximo de lock_timeout de PostgreSQL (2^31-1 ms).
+    for valor in (-1, float("inf"), float("nan"), 2**31 / 1000):
+        with pytest.raises(ValidationError):
+            Settings(schema_turn_timeout_seconds=valor)
+    with pytest.raises(ValueError, match="negativo"):
+        build_session_factory("sqlite://", schema_turn_timeout_seconds=-1)
+
+
+def test_la_api_y_el_detector_arrancan_con_la_espera_del_turno_configurada(
+    model_dir, tmp_path, monkeypatch
+):
+    """Las dos entradas pasan schema_turn_timeout_seconds a build_session_factory."""
+    from fraud import detector
+    from fraud.api.main import create_app
+
+    settings = Settings(environment="test", model_dir=model_dir, schema_turn_timeout_seconds=0,
+                        database_url=f"sqlite:///{tmp_path}/entradas.db")
+    esperas = []
+
+    def build_session_factory_espia(url, **opciones):
+        esperas.append(opciones)
+        return build_session_factory(url, **opciones)
+
+    monkeypatch.setattr("fraud.api.main.build_session_factory", build_session_factory_espia)
+    with TestClient(create_app(settings)):
+        pass
+    # El detector lo importa de fraud.db al arrancar (dentro de main).
+    monkeypatch.setattr("fraud.db.build_session_factory", build_session_factory_espia)
+    monkeypatch.setattr("fraud.config.get_settings", lambda: settings)
+    monkeypatch.setattr("fraud.logging_conf.configure_logging", lambda level: None)
+    monkeypatch.setattr(detector.FraudDetector, "run_forever", lambda self: None)
+    detector.main()
+    assert esperas == [{"schema_turn_timeout_seconds": 0}] * 2
