@@ -41,7 +41,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings
-        app.state.session_factory = build_session_factory(settings.database_url)
+        app.state.session_factory = build_session_factory(
+            settings.database_url,
+            schema_turn_timeout_seconds=settings.schema_turn_timeout_seconds)
         ensure_model(settings.model_dir)
         model, metadata = load(settings.model_dir)
         app.state.model_metadata = metadata

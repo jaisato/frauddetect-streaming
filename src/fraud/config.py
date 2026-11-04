@@ -48,6 +48,11 @@ class Settings(BaseSettings):
 
     # Persistencia de alertas
     database_url: str = "sqlite:///./data/fraud.db"
+    # En PostgreSQL, cada proceso crea y ajusta el esquema al arrancar por turno (README,
+    # «Publicación de alertas»): si otro lo tiene, se espera a que termine como mucho estos
+    # segundos y, si no acaba, el arranque falla y Compose lo reintenta. 0 = se espera sin
+    # limite. Hasta el maximo de lock_timeout de PostgreSQL (2^31-1 ms, unos 24 dias).
+    schema_turn_timeout_seconds: float = Field(default=120.0, ge=0, le=(2**31 - 1) / 1000)
 
     # Modelo
     model_dir: str = "models"
