@@ -1,6 +1,7 @@
 # CI: ruff, pytest y el build de validación de la imagen Docker los ejecuta el
 # workflow reutilizable python-ci de jaisato/.github; aquí solo quedan las
-# entradas que diferencian a este repositorio.
+# entradas que diferencian a este repositorio y un job propio con PostgreSQL
+# para las pruebas que el pytest del reutilizable se salta por no tenerlo.
 name: CI
 
 on:
@@ -24,3 +25,58 @@ jobs:
       ruff-format: false
       extra-test-args: -v
       docker-build: true
+
+  # Las pruebas de tests/test_db.py que necesitan PostgreSQL (se saltan sin
+  # FRAUD_TEST_POSTGRES_URL): solo ese módulo, contra un servicio postgres
+  # desechable, para que el job dure un minuto. Mismas reglas que python-ci: las
+  # acciones ancladas a su SHA y los valores llegan al shell por `env`.
+  postgres:
+    name: Tests de PostgreSQL
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    services:
+      postgres:
+        image: postgres:16-alpine # la misma que en los dos docker-compose
+        env:
+          POSTGRES_USER: fraud
+          POSTGRES_PASSWORD: fraud
+          POSTGRES_DB: fraud
+        ports:
+          - 5432/tcp
+        # El job no empieza hasta que el servicio responde.
+        options: >-
+          --health-cmd "pg_isready -U fraud -d fraud"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          # Los mismos globs que python-ci: misma clave y, por tanto, la misma caché
+          # de pip que ya llenan sus jobs.
+          cache-dependency-path: |
+            **/pyproject.toml
+            **/requirements*.txt
+            **/requirements*.lock
+
+      # requirements-dev.txt entero, como python-ci: lo que estas pruebas no usan
+      # (uvicorn, confluent-kafka, redis, ruff) son 21 MB de 96 MB, segundos con la
+      # caché, y así no hay una segunda lista de dependencias que mantener.
+      - name: Instalar dependencias
+        run: pip install -r requirements-dev.txt
+
+      # -q ya va en addopts (pyproject.toml); otro -q quitaría el resumen final.
+      - name: pytest (solo las pruebas que necesitan PostgreSQL)
+        env:
+          FRAUD_TEST_POSTGRES_URL: postgresql+psycopg://fraud:fraud@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/fraud
+        run: pytest -p no:cacheprovider tests/test_db.py

@@ -9,17 +9,19 @@ import time
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy import exc as sa_exc
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Engine, make_url
 
 from fraud.bus import InMemoryBus
 from fraud.config import Settings
 from fraud.db import (
+    CLAVE_DEL_TURNO_PARA_EL_ESQUEMA,
     INDICE_DE_PURGA,
     LONGITUD_CARD_ID,
     Alert,
     AlertOutbox,
+    Base,
     build_session_factory,
     utcnow,
 )
@@ -190,9 +192,11 @@ class _Retencion:
     arranque sigue esperando, es que no respeto su lock_timeout.
     """
 
+    SENTENCIA = "LOCK TABLE alert_outbox IN ROW EXCLUSIVE MODE"
+
     def __init__(self, engine, soltar_en):
         self.conn = engine.connect()
-        self.conn.execute(text("LOCK TABLE alert_outbox IN ROW EXCLUSIVE MODE"))
+        self.conn.execute(text(self.SENTENCIA))
         self.temporizador = threading.Timer(soltar_en, self.soltar)
         self.temporizador.start()
         self._cerrojo = threading.Lock()
@@ -202,6 +206,54 @@ class _Retencion:
             if not self.conn.closed:
                 self.conn.rollback()
                 self.conn.close()
+
+
+class _OtroArranque(_Retencion):
+    """Otro proceso que tiene el turno del esquema (su bloqueo consultivo) hasta soltarlo."""
+
+    SENTENCIA = f"SELECT pg_advisory_xact_lock({CLAVE_DEL_TURNO_PARA_EL_ESQUEMA})"
+
+    def esperar_a_que_esperen(self, arranques, plazo=15):
+        """Vuelve cuando `arranques` sesiones estan esperando el turno (sin dormir a ciegas)."""
+        fin = time.monotonic() + plazo
+        while True:
+            with self.conn.engine.connect() as conn:
+                esperando = conn.scalar(text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'"))
+            if esperando >= arranques:
+                return
+            assert time.monotonic() < fin, f"esperan el turno {esperando} de {arranques}"
+            time.sleep(0.02)
+
+
+class _ArranquesALaVez:
+    """`replicas` arranques a la vez, cada uno en un hilo con su motor (como procesos aparte)."""
+
+    def __init__(self, url, replicas):
+        self.fabricas, self.errores = [], []
+        barrera = threading.Barrier(replicas)
+
+        def arrancar():
+            barrera.wait()
+            try:
+                self.fabricas.append(build_session_factory(url))
+            except Exception as exc:  # noqa: BLE001 - lo comprueba la prueba
+                self.errores.append(exc)
+
+        self.hilos = [threading.Thread(target=arrancar) for _ in range(replicas)]
+        for hilo in self.hilos:
+            hilo.start()
+
+    def esperar(self, plazo=60):
+        for hilo in self.hilos:
+            hilo.join(plazo)
+        assert not any(hilo.is_alive() for hilo in self.hilos), "algun arranque sigue colgado"
+        return self.fabricas, self.errores
+
+    def cerrar(self):
+        for fabrica in self.fabricas:
+            fabrica.kw["bind"].dispose()
 
 
 def test_postgresql_si_la_tabla_sigue_retenida_el_arranque_falla_sin_colgarse(
@@ -380,25 +432,136 @@ def test_postgresql_varias_replicas_que_arrancan_a_la_vez_sobre_la_tabla_de_ante
             " created_at, attempts, published_at)"
             " SELECT md5(g::text)::uuid::text, 'tx-' || g, 'fraud-alerts', 'card-' || g,"
             " '{}'::json, now(), 1, now() FROM generate_series(1, 50000) g"))
-    replicas = 4
-    barrera = threading.Barrier(replicas)
-    fabricas, errores = [], []
-
-    def arrancar():
-        barrera.wait()
-        try:
-            fabricas.append(build_session_factory(postgres_url))
-        except Exception as exc:  # noqa: BLE001 - se comprueba abajo
-            errores.append(exc)
-
-    hilos = [threading.Thread(target=arrancar) for _ in range(replicas)]
-    for hilo in hilos:
-        hilo.start()
-    for hilo in hilos:
-        hilo.join(60)
-    assert errores == [] and len(fabricas) == replicas
+    arranques = _ArranquesALaVez(postgres_url, 4)
+    fabricas, errores = arranques.esperar()
+    assert errores == [] and len(fabricas) == 4
     assert _longitud_de_la_clave(antes) == LONGITUD_CARD_ID
     assert _indice_de_purga(antes) is not None
-    for fabrica in fabricas:
-        fabrica.kw["bind"].dispose()
+    arranques.cerrar()
     antes.dispose()
+
+
+@pytest.fixture()
+def esquemas_vacios_que_vio_create_all(monkeypatch):
+    """Por cada create_all, si encontro el esquema vacio (lo mira ya dentro del turno)."""
+    vacios = []
+    original = Base.metadata.create_all
+
+    def create_all(bind, **kwargs):
+        vacios.append(not inspect(bind).get_table_names())
+        return original(bind, **kwargs)
+
+    monkeypatch.setattr(Base.metadata, "create_all", create_all)
+    return vacios
+
+
+def _tablas_e_indices(engine):
+    inspector = inspect(engine)
+    tablas = set(inspector.get_table_names())
+    indices = {i["name"] for t in tablas for i in inspector.get_indexes(t)}
+    return tablas, indices
+
+
+def test_postgresql_varios_arranques_a_la_vez_sobre_una_bd_vacia_crean_el_esquema_una_vez(
+    postgres_url, esquemas_vacios_que_vio_create_all, caplog
+):
+    """La API y el detector en el primer `docker compose up`: ninguno falla.
+
+    Otro proceso tiene el turno cuando llegan los cuatro, para que los cuatro tengan
+    que esperarlo y despues pasen uno a uno; sin el turno, los que no llegan primero
+    fallan al registrar en el catalogo las tablas que crea el primero.
+    """
+    admin = create_engine(postgres_url)
+    otro = _OtroArranque(admin, soltar_en=15)
+    try:
+        with caplog.at_level("INFO", logger="fraud.db"):
+            arranques = _ArranquesALaVez(postgres_url, 4)
+            otro.esperar_a_que_esperen(4)
+            otro.soltar()
+            fabricas, errores = arranques.esperar()
+    finally:
+        otro.temporizador.cancel()
+        otro.soltar()
+    assert errores == [] and len(fabricas) == 4
+    assert caplog.text.count("otro proceso lo esta creando o ajustando") == 4
+    # Solo el primero encontro el esquema vacio y lo creo; los demas ya lo vieron hecho.
+    assert esquemas_vacios_que_vio_create_all == [True, False, False, False]
+    tablas, indices = _tablas_e_indices(admin)
+    assert tablas == {"alerts", "alert_outbox"}
+    assert {"ix_alerts_card_id", "ix_alerts_score", "ix_alert_outbox_pendientes",
+            INDICE_DE_PURGA} <= indices
+    with fabricas[-1]() as session:  # y se puede escribir con cualquiera de ellos
+        session.add(AlertOutbox(**_fila("tx-nueva", "c" * LONGITUD_CARD_ID)))
+        session.commit()
+    assert _claves(fabricas[0]) == ["c" * LONGITUD_CARD_ID]
+    arranques.cerrar()
+    admin.dispose()
+
+
+def test_postgresql_varios_arranques_a_la_vez_sobre_el_esquema_ya_creado(
+    postgres_url, esquemas_vacios_que_vio_create_all, caplog
+):
+    with caplog.at_level("INFO", logger="fraud.db"):
+        build_session_factory(postgres_url).kw["bind"].dispose()
+    assert "se espera" not in caplog.text  # con el turno libre no se espera a nadie
+    admin = create_engine(postgres_url)
+    otro = _OtroArranque(admin, soltar_en=15)
+    try:
+        with caplog.at_level("INFO", logger="fraud.db"):
+            arranques = _ArranquesALaVez(postgres_url, 4)
+            otro.esperar_a_que_esperen(4)
+            otro.soltar()
+            fabricas, errores = arranques.esperar()
+    finally:
+        otro.temporizador.cancel()
+        otro.soltar()
+    assert errores == [] and len(fabricas) == 4
+    assert esquemas_vacios_que_vio_create_all == [True, False, False, False, False]
+    assert "creado" not in caplog.text and "ampliada" not in caplog.text
+    assert _tablas_e_indices(admin)[0] == {"alerts", "alert_outbox"}
+    arranques.cerrar()
+    admin.dispose()
+
+
+def test_postgresql_si_otro_arranque_no_suelta_el_turno_este_falla_sin_colgarse(
+    postgres_url, monkeypatch, caplog
+):
+    """Pasada la espera, el arranque falla (y Compose lo reintenta) en vez de colgarse."""
+    monkeypatch.setattr("fraud.db.ESPERA_A_OTRO_ARRANQUE", "200ms")
+    admin = create_engine(postgres_url)
+    otro = _OtroArranque(admin, soltar_en=10)
+    inicio = time.monotonic()
+    try:
+        with caplog.at_level("INFO", logger="fraud.db"), pytest.raises(
+            sa_exc.OperationalError, match="lock timeout"
+        ):
+            build_session_factory(postgres_url)
+        assert time.monotonic() - inicio < 5
+        assert "se espera a que termine (como mucho 200ms)" in caplog.text
+        assert inspect(admin).get_table_names() == []  # sin turno no toco el esquema
+    finally:
+        otro.temporizador.cancel()
+        otro.soltar()
+    factory = build_session_factory(postgres_url)  # Compose lo reintenta y ahora puede
+    assert _tablas_e_indices(admin)[0] == {"alerts", "alert_outbox"}
+    factory.kw["bind"].dispose()
+    admin.dispose()
+
+
+def test_sqlite_arranca_sin_pedir_turno(tmp_path):
+    """En SQLite (un solo proceso) el arranque crea el esquema sin bloqueo consultivo."""
+    sentencias = []
+
+    def anotar(conn, cursor, statement, parameters, context, executemany):
+        sentencias.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", anotar)
+    try:
+        fichero = f"sqlite:///{tmp_path}/arranque.db"
+        for url in ("sqlite://", fichero, fichero):  # en memoria, en fichero y otra vez
+            factory = build_session_factory(url)
+            assert _tablas_e_indices(factory.kw["bind"])[0] == {"alerts", "alert_outbox"}
+            factory.kw["bind"].dispose()
+    finally:
+        event.remove(Engine, "before_cursor_execute", anotar)
+    assert sentencias and not [s for s in sentencias if "advisory" in s]
