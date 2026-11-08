@@ -25,3 +25,34 @@ def test_transacciones_validas():
         assert tx.amount > 0
         assert len(tx.country) == 2
         assert tx.merchant_category
+
+
+def test_el_simulador_publica_cada_transaccion_con_su_card_id_como_clave(monkeypatch):
+    """Con varias particiones, la clave lleva todas las de una tarjeta a la misma."""
+    import pytest
+
+    from fraud import simulator
+    from fraud.config import Settings
+
+    publicadas = []
+
+    class _Fin(Exception):
+        pass
+
+    class _Bus:
+        def publish(self, topic, message, *, key=None):
+            publicadas.append((topic, message, key))
+            if len(publicadas) == 20:
+                raise _Fin
+
+    monkeypatch.setattr("fraud.bus.build_bus", lambda settings, **kwargs: _Bus())
+    monkeypatch.setattr("fraud.config.get_settings", lambda: Settings(bus_backend="kafka"))
+    monkeypatch.setattr("fraud.logging_conf.configure_logging", lambda level: None)
+    monkeypatch.setattr(simulator.time, "sleep", lambda segundos: None)
+    with pytest.raises(_Fin):
+        simulator.run_producer()
+    assert len(publicadas) == 20
+    for topic, message, key in publicadas:
+        assert topic == "transactions"
+        assert key == message["card_id"]
+        assert "_label" in message

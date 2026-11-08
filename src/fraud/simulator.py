@@ -126,11 +126,23 @@ def run_producer() -> None:
         n_customers=300, n_events=10_000_000, fraud_ratio=settings.simulator_fraud_ratio
     )
     for tx, label in stream:
-        payload = tx.model_dump()
-        payload["timestamp"] = time.time()  # en vivo usamos reloj real
-        payload["_label"] = label  # solo para evaluacion en demo
-        bus.publish(settings.transactions_topic, payload)
+        publicar_transaccion(bus, settings.transactions_topic, tx, label)
         time.sleep(interval)
+
+
+def publicar_transaccion(bus, topic: str, tx: Transaction, label: int) -> None:
+    """Publica una transaccion en vivo con su card_id como clave.
+
+    Sin clave, Kafka repartia las transacciones de una tarjeta entre particiones y,
+    con varias replicas del detector, se procesaban a la vez y desordenadas: una
+    anterior que llegaba despues contaba 0 s desde la "ultima" (velocidad_extrema) y
+    entraba en la rafaga de la hora siguiente. Con la clave, todas las de una tarjeta
+    van a la misma particion y las procesa una sola replica, en orden.
+    """
+    payload = tx.model_dump()
+    payload["timestamp"] = time.time()  # en vivo usamos reloj real
+    payload["_label"] = label  # solo para evaluacion en demo
+    bus.publish(topic, payload, key=tx.card_id)
 
 
 if __name__ == "__main__":
