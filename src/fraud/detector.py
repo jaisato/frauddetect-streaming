@@ -175,9 +175,9 @@ def es_fallo_transitorio_o_sistemico(exc: BaseException) -> bool:
       los mensajes cuando se arregle.
 
     Todo lo demas es un fallo permanente del propio mensaje (un bug ante un payload
-    no previsto, el estado corrupto de una tarjeta, un DataError, un WRONGTYPE de
-    Redis): se repetiria igual en cada reintento y los demas mensajes si se pueden
-    procesar.
+    no previsto, un DataError, un WRONGTYPE de Redis): se repetiria igual en cada
+    reintento y los demas mensajes si se pueden procesar. Un estado de tarjeta
+    ilegible no llega aqui: el feature store lo reinicia.
     """
     if isinstance(exc, _TRANSITORIOS_DE_PYTHON):
         return True
@@ -393,8 +393,8 @@ class FraudDetector:
           entregar y el procesado es idempotente (features por tx_id y alerta
           unica por tx_id).
         - Cualquier otro fallo es permanente para ESE mensaje (un bug ante un
-          payload no previsto, el estado corrupto de una tarjeta en Redis, un
-          DataError de la BD): ni reintentar ni reiniciar lo arregla, y relanzarlo
+          payload no previsto, un WRONGTYPE de Redis, un DataError de la BD): ni
+          reintentar ni reiniciar lo arregla, y relanzarlo
           dejaba el detector en un bucle de reinicios con la particion parada. Se
           registra (tipo, tx_id y punto del codigo, sin valores), se cuenta y se
           sigue con el siguiente mensaje: el bus guarda su offset.

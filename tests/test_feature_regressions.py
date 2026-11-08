@@ -1,6 +1,7 @@
 import json
 from unittest.mock import MagicMock
 
+import pytest
 from redis import WatchError
 
 from fraud.domain import Transaction
@@ -34,3 +35,49 @@ def test_redis_conflict_reloads_the_concurrent_update():
     assert state["hist_count"] == 2
     assert state["hist_sum"] == 20
     assert pipe.set.call_args.kwargs["ex"] == 60
+
+
+def _redis_store_con(guardado):
+    store = object.__new__(RedisFeatureStore)
+    store._ttl = 60
+    store._client = MagicMock()
+    pipe = store._client.pipeline.return_value.__enter__.return_value
+    pipe.get.return_value = guardado
+    pipe.execute.return_value = [True]
+    return store, pipe
+
+
+@pytest.mark.parametrize(
+    "guardado",
+    [
+        "{no es json",
+        json.dumps({"recent": [[1, 10]]}),  # faltan campos
+        json.dumps({"recent": [["a", "b"]], "hist_count": 1, "hist_sum": 10,
+                    "home_country": "ES"}),  # fallaba después, al comparar
+        json.dumps({"recent": [], "hist_count": 1, "hist_sum": 10, "home_country": "ES",
+                    "seen": {"2": {"n_tx_1h": 1}}}),  # features incompletas
+        json.dumps({"recent": [[1, 1e400]], "hist_count": 1, "hist_sum": 10,
+                    "home_country": "ES"}),  # inf
+    ],
+    ids=["json-roto", "sin-campos", "tipos", "seen-incompleto", "no-finito"],
+)
+def test_un_estado_ilegible_en_redis_se_reinicia_en_vez_de_fallar_siempre(guardado, caplog):
+    """Antes cada transacción de la tarjeta fallaba como permanente (y se descartaba)
+    hasta que caducara su clave, porque el estado roto nunca se reescribía."""
+    store, pipe = _redis_store_con(guardado)
+    with caplog.at_level("WARNING", logger="fraud.features"):
+        result = store.update_and_get(tx(2))
+    assert result.n_tx_1h == 0  # empieza de cero, como una tarjeta nueva
+    assert result.seconds_since_last == 86_400.0
+    state = json.loads(pipe.set.call_args.args[1])  # el SET sustituye el estado roto
+    assert state["hist_count"] == 1 and state["recent"] == [[2.0, 10.0]]
+    assert "ilegible" in caplog.text and "tx_id='2'" in caplog.text
+
+
+def test_un_estado_de_antes_del_campo_seen_sigue_valiendo():
+    store, pipe = _redis_store_con(json.dumps(
+        {"recent": [[1, 10]], "hist_count": 1, "hist_sum": 10, "home_country": "ES"}
+    ))
+    result = store.update_and_get(tx(2))
+    assert result.n_tx_1h == 1 and result.seconds_since_last == 1
+    assert json.loads(pipe.set.call_args.args[1])["hist_count"] == 2
