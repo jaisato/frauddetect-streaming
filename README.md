@@ -33,7 +33,7 @@ Todos los componentes de infraestructura están **desacoplados por interfaces** 
 docker compose up --build -d
 ```
 
-Arranca: Kafka (KRaft, sin Zookeeper), `trainer` (entrena el modelo y termina), `simulator` (~5 tx/s), `detector`, `api` (http://localhost:8040, docs en `/docs`), Redis y PostgreSQL.
+Arranca: Kafka (imagen oficial `apache/kafka`, KRaft, sin Zookeeper; los tópicos se crean al vuelo con 3 particiones), `trainer` (entrena el modelo y termina), `simulator` (~5 tx/s), `detector`, `api` (http://localhost:8040, docs en `/docs`), Redis y PostgreSQL.
 
 En ~30 segundos ya hay alertas:
 
@@ -96,7 +96,7 @@ FRAUD_TEST_POSTGRES_URL=postgresql+psycopg://postgres:fraud@127.0.0.1:55440/post
 
 ## 🏭 Despliegue a producción (VPS netcup + VPN)
 
-Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Resumen: `setup-vps.sh` → peers WireGuard → login GHCR → `/opt/frauddetect-streaming` + `.env` (password Postgres, umbral) → `git tag v1.0.0 && git push --tags`. La API solo es accesible por la VPN (Caddy TLS) y exige la cabecera `X-API-Key` (`FRAUD_API_KEY`, obligatoria en producción) en todo salvo `/health`; Kafka/Redis/Postgres jamás se exponen. El simulador en producción se activa solo para demos: `docker compose -f docker-compose.prod.yml --profile demo up -d simulator`. Escalar el detector: `--scale detector=3` (mismo `group.id` de Kafka → reparto de particiones; estado compartido en Redis).
+Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Resumen: `setup-vps.sh` → peers WireGuard → login GHCR → `/opt/frauddetect-streaming` + `.env` (password Postgres, umbral) → `git tag v1.0.0 && git push --tags`. La API solo es accesible por la VPN (Caddy TLS) y exige la cabecera `X-API-Key` (`FRAUD_API_KEY`, obligatoria en producción) en todo salvo `/health`; Kafka/Redis/Postgres jamás se exponen. El simulador en producción se activa solo para demos: `docker compose -f docker-compose.prod.yml --profile demo up -d simulator`. Escalar el detector: `--scale detector=3` (mismo `group.id` de Kafka → reparto de las 3 particiones; estado compartido en Redis). Quien publique en `transactions` debe usar el `card_id` como clave, como hace el simulador: así todas las transacciones de una tarjeta van a la misma partición y las procesa una sola réplica, en orden (sin clave, una transacción anterior procesada después contaba 0 s desde la «última» y podía disparar una alerta falsa).
 
 ## 🧠 Decisiones de diseño
 
@@ -108,7 +108,7 @@ Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Re
 
 ## 🗺️ Posibles extensiones
 
-Dashboard Grafana sobre Postgres, reglas duras pre-modelo (listas negras), reentrenamiento programado con datos etiquetados por analistas, detección de drift del score, y despliegue del detector como consumer group multi-réplica con particionado por `card_id`.
+Dashboard Grafana sobre Postgres, reglas duras pre-modelo (listas negras), reentrenamiento programado con datos etiquetados por analistas, detección de drift del score, y particiones de `transactions` dimensionadas para más réplicas del detector (hoy, 3 por defecto).
 
 ---
 *Proyecto de portfolio orientado a **ML Engineer / Data Engineer (streaming)** en fintech y banca. Licencia MIT.*
