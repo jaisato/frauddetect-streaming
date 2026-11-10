@@ -125,6 +125,23 @@ Configura en *Settings -> Secrets and variables -> Actions*:
 | Estado              | `docker compose -f docker-compose.prod.yml ps`                          |
 | Backup de volumenes | `docker run --rm -v <vol>:/v -v /backup:/b alpine tar czf /b/vol.tgz /v`|
 
+### Cambio de imagen de Kafka (de Bitnami a `apache/kafka`)
+
+`bitnami/kafka:3.7` ya no se puede descargar de Docker Hub (Bitnami retiro sus
+etiquetas en 2025): un VPS nuevo, o uno que haya purgado la imagen, no arrancaba.
+El compose usa ahora la imagen oficial `apache/kafka` con sus datos en el volumen
+`kafka-logs`, porque el formato y la ruta de los de Bitnami (`kafka-data`) no le
+sirven. Al desplegar esta version en un VPS que ya tenia Kafka:
+
+1. Espera a que el detector haya consumido lo pendiente (`docker compose -f
+   docker-compose.prod.yml logs detector`) y para el simulador si esta activo: los
+   mensajes que queden en los topicos de la imagen anterior no pasan a la nueva.
+   Las alertas no se pierden: estan en PostgreSQL y, las pendientes, en su outbox.
+2. Despliega como siempre. Los topicos se crean vacios, con 3 particiones, y el
+   detector empieza por el principio de `transactions` (`auto.offset.reset=earliest`).
+3. Comprobado el despliegue, borra el volumen antiguo:
+   `docker volume rm frauddetect-streaming_kafka-data` (`docker volume ls` da el nombre).
+
 ## 7. Checklist de seguridad
 
 - [x] `ufw` deniega todo excepto 22/tcp y 51820/udp; la API solo escucha en la VPN.

@@ -9,12 +9,15 @@ El detector necesita, por cada transaccion, contexto historico de la tarjeta
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
 from fraud.domain import Transaction
+
+logger = logging.getLogger(__name__)
 
 WINDOW_SECONDS = 3600
 MAX_RECENT = 100
@@ -71,14 +74,59 @@ class _CardState:
 
     @classmethod
     def from_json(cls, raw: str) -> _CardState:
-        state = cls()
-        data = json.loads(raw)
-        state.recent = [tuple(pair) for pair in data["recent"]]
-        state.hist_count = data["hist_count"]
-        state.hist_sum = data["hist_sum"]
-        state.home_country = data["home_country"]
-        state.seen = data.get("seen", {})  # estados guardados antes de existir el campo
-        return state
+        """Estado guardado en Redis; EstadoIlegible si no tiene la forma esperada.
+
+        Se comprueban los tipos que usa ``_compute`` (pares numéricos finitos en
+        ``recent``, features completas en ``seen``...): un estado que solo fallara
+        más adelante, al calcular, también es ilegible.
+        """
+        try:
+            data = json.loads(raw)
+            state = cls()
+            state.recent = [(_finito(ts), _finito(amount)) for ts, amount in data["recent"]]
+            state.hist_count = int(data["hist_count"])
+            _finito(state.hist_count)  # _compute divide entre él: tiene que caber en un float
+            state.hist_sum = _finito(data["hist_sum"])
+            home = data["home_country"]
+            if home is not None and not isinstance(home, str):
+                raise TypeError("home_country no es texto")
+            state.home_country = home
+            seen = data.get("seen", {})  # estados guardados antes de existir el campo
+            if not isinstance(seen, dict):
+                raise TypeError("seen no es un objeto")
+            state.seen = {str(tx_id): _features(f) for tx_id, f in seen.items()}
+            if state.hist_count < 0:
+                raise ValueError("hist_count negativo")
+            return state
+        except (
+            ValueError, TypeError, KeyError, AttributeError,
+            # int(inf) y float() de un entero de cientos de cifras no dan ValueError,
+            # y un JSON muy anidado tampoco: sin ellos el estado seguía sin reiniciarse.
+            OverflowError, RecursionError,
+        ) as exc:
+            raise EstadoIlegible(type(exc).__name__) from exc
+
+
+class EstadoIlegible(ValueError):
+    """El estado de una tarjeta guardado en Redis no tiene la forma esperada."""
+
+
+def _finito(valor) -> float:
+    numero = float(valor)
+    if not math.isfinite(numero):
+        raise ValueError("número no finito")
+    return numero
+
+
+def _features(guardadas) -> dict:
+    """Features de una transacción ya vista, con los tipos que usa la reentrega."""
+    return asdict(OnlineFeatures(
+        n_tx_1h=int(_finito(guardadas["n_tx_1h"])),
+        sum_amount_1h=_finito(guardadas["sum_amount_1h"]),
+        seconds_since_last=_finito(guardadas["seconds_since_last"]),
+        avg_amount_hist=_finito(guardadas["avg_amount_hist"]),
+        is_foreign=bool(guardadas["is_foreign"]),
+    ))
 
 
 def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
@@ -144,7 +192,7 @@ class RedisFeatureStore:
                 try:
                     pipe.watch(key)
                     raw = pipe.get(key)
-                    state = _CardState.from_json(raw) if raw else _CardState()
+                    state = self._cargar(raw, tx)
                     features = _compute(state, tx)
                     pipe.multi()
                     pipe.set(key, state.to_json(), ex=self._ttl)
@@ -153,6 +201,26 @@ class RedisFeatureStore:
                 except WatchError:
                     # Reload state after another worker updated this card.
                     continue
+
+
+    @staticmethod
+    def _cargar(raw: str | None, tx: Transaction) -> _CardState:
+        """Estado de la tarjeta; uno nuevo si no hay o si el guardado es ilegible.
+
+        Un estado ilegible (escrito por otra versión, editado a mano, truncado)
+        hacía fallar como permanente cada transacción de esa tarjeta, porque el
+        estado nunca se reescribía: la tarjeta quedaba fuera de la detección hasta
+        que caducara su clave (7 días). Se registra y se empieza de cero: se
+        pierde su historial, no sus transacciones, y el SET lo sustituye.
+        """
+        if not raw:
+            return _CardState()
+        try:
+            return _CardState.from_json(raw)
+        except EstadoIlegible as exc:
+            logger.warning("Estado de tarjeta ilegible en Redis (%s): se reinicia su historial "
+                           "tx_id=%r", exc, tx.tx_id)
+            return _CardState()
 
 
 def build_feature_store(settings) -> FeatureStore:

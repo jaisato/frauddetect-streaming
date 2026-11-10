@@ -33,7 +33,7 @@ Todos los componentes de infraestructura están **desacoplados por interfaces** 
 docker compose up --build -d
 ```
 
-Arranca: Kafka (KRaft, sin Zookeeper), `trainer` (entrena el modelo y termina), `simulator` (~5 tx/s), `detector`, `api` (http://localhost:8040, docs en `/docs`), Redis y PostgreSQL.
+Arranca: Kafka (imagen oficial `apache/kafka`, KRaft, sin Zookeeper; los tópicos se crean al vuelo con 3 particiones), `trainer` (entrena el modelo y termina), `simulator` (~5 tx/s), `detector`, `api` (http://localhost:8040, docs en `/docs`), Redis y PostgreSQL.
 
 En ~30 segundos ya hay alertas:
 
@@ -96,7 +96,7 @@ FRAUD_TEST_POSTGRES_URL=postgresql+psycopg://postgres:fraud@127.0.0.1:55440/post
 
 ## 🏭 Despliegue a producción (VPS netcup + VPN)
 
-Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Resumen: `setup-vps.sh` → peers WireGuard → login GHCR → `/opt/frauddetect-streaming` + `.env` (password Postgres, umbral) → `git tag v1.0.0 && git push --tags`. La API solo es accesible por la VPN (Caddy TLS) y exige la cabecera `X-API-Key` (`FRAUD_API_KEY`, obligatoria en producción) en todo salvo `/health`; Kafka/Redis/Postgres jamás se exponen. El simulador en producción se activa solo para demos: `docker compose -f docker-compose.prod.yml --profile demo up -d simulator`. Escalar el detector: `--scale detector=3` (mismo `group.id` de Kafka → reparto de particiones; estado compartido en Redis).
+Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Resumen: `setup-vps.sh` → peers WireGuard → login GHCR → `/opt/frauddetect-streaming` + `.env` (password Postgres, umbral) → `git tag v1.0.0 && git push --tags`. La API solo es accesible por la VPN (Caddy TLS) y exige la cabecera `X-API-Key` (`FRAUD_API_KEY`, obligatoria en producción) en todo salvo `/health`; Kafka/Redis/Postgres jamás se exponen. El simulador en producción se activa solo para demos: `docker compose -f docker-compose.prod.yml --profile demo up -d simulator`. Escalar el detector: `--scale detector=3` (mismo `group.id` de Kafka → reparto de las 3 particiones; estado compartido en Redis). Quien publique en `transactions` debe usar el `card_id` como clave, como hace el simulador: así todas las transacciones de una tarjeta van a la misma partición y las procesa una sola réplica, en orden (sin clave, una transacción anterior procesada después contaba 0 s desde la «última» y podía disparar una alerta falsa).
 
 ## 🧠 Decisiones de diseño
 
@@ -108,7 +108,7 @@ Guía completa: [`deploy/DESPLIEGUE_NETCUP.md`](deploy/DESPLIEGUE_NETCUP.md). Re
 
 ## 🗺️ Posibles extensiones
 
-Dashboard Grafana sobre Postgres, reglas duras pre-modelo (listas negras), reentrenamiento programado con datos etiquetados por analistas, detección de drift del score, y despliegue del detector como consumer group multi-réplica con particionado por `card_id`.
+Dashboard Grafana sobre Postgres, reglas duras pre-modelo (listas negras), reentrenamiento programado con datos etiquetados por analistas, detección de drift del score, y particiones de `transactions` dimensionadas para más réplicas del detector (hoy, 3 por defecto).
 
 ---
 *Proyecto de portfolio orientado a **ML Engineer / Data Engineer (streaming)** en fintech y banca. Licencia MIT.*
@@ -123,7 +123,7 @@ La regla: un fallo **permanente** es propio del mensaje (reintentarlo o reinicia
 | Mensaje inválido | `ValidationError`, un JSON que no es objeto | Log sin valores y descarte; el offset se guarda. |
 | Transitorio | Conexión o timeout de Redis (`redis.ConnectionError`, `redis.TimeoutError`); `OperationalError`, `InterfaceError`, `DisconnectionError` y `TimeoutError` (pool) de SQLAlchemy, o una desconexión que SQLAlchemy detecta; `KafkaException` reintentable o fatal; `BufferError` (cola del productor llena); `ConnectionError`, `TimeoutError` y errores de red o DNS; una entrega al dead-letter que Kafka no confirma (`DeliveryError`). | Reintentos a 1, 2 y 4 s. Si persiste, se relanza sin guardar el offset y Compose reinicia el detector; Kafka reentrega el mensaje y el procesado es idempotente por `tx_id`. |
 | Sistémico | Esquema de la BD que no corresponde al código: `ProgrammingError` (tabla o columna inexistente, permisos), `NoSuchTableError`, `NoSuchColumnError`. Redis que rechaza todas las escrituras por su estado: memoria llena (`OOM`), réplica de solo lectura tras un failover (`READONLY`), volcado a disco fallido (`MISCONF`), permisos o autenticación (`NOPERM`, `NOAUTH`, `WRONGPASS`), carga del volcado (`LOADING`), script bloqueante (`BUSY`), clúster caído o rehaciendo slots (`CLUSTERDOWN`, `TRYAGAIN`, `MASTERDOWN`). redis-py da unos con subclase propia y otros como `ResponseError` cuyo mensaje empieza por el código, también dentro de MULTI/EXEC (la escritura del feature store). | Igual que un transitorio. No se arregla solo: el detector se queda reiniciándose (visible en los logs) hasta que se corrige (migrar la BD, liberar memoria o promover un primario en Redis...), sin perder mensajes. |
-| Fallo permanente | Cualquier otra: un bug ante un payload no previsto, el estado corrupto de una tarjeta en Redis, un `DataError` de la BD, un error de datos de Redis como `WRONGTYPE`. | Log de error con el tipo, el `tx_id` y el punto del código (sin el mensaje de la excepción, que puede llevar datos de la tarjeta) y el total de descartes desde el arranque; se descarta, se guarda el offset y se sigue con el siguiente mensaje. |
+| Fallo permanente | Cualquier otra: un bug ante un payload no previsto, un `DataError` de la BD, un error de datos de Redis como `WRONGTYPE`. (Un estado de tarjeta ilegible en Redis —JSON roto, campos que faltan, tipos o números no finitos— ya no: se registra un aviso y la tarjeta empieza de cero; antes cada transacción suya fallaba aquí hasta que caducara la clave.) | Log de error con el tipo, el `tx_id` y el punto del código (sin el mensaje de la excepción, que puede llevar datos de la tarjeta) y el total de descartes desde el arranque; se descarta, se guarda el offset y se sigue con el siguiente mensaje. |
 
 Antes todo lo que no era de validación se reintentaba y se relanzaba: un fallo determinista de un mensaje reiniciaba el detector en bucle y paraba la partición. Al revés, un esquema sin migrar o un Redis que rechaza las escrituras no pueden contarse como permanentes: con el dead-letter vacío por defecto se descartarían en silencio todas las alertas (o, con Redis, todos los mensajes).
 
