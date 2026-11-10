@@ -85,6 +85,7 @@ class _CardState:
             state = cls()
             state.recent = [(_finito(ts), _finito(amount)) for ts, amount in data["recent"]]
             state.hist_count = int(data["hist_count"])
+            _finito(state.hist_count)  # _compute divide entre él: tiene que caber en un float
             state.hist_sum = _finito(data["hist_sum"])
             home = data["home_country"]
             if home is not None and not isinstance(home, str):
@@ -97,7 +98,12 @@ class _CardState:
             if state.hist_count < 0:
                 raise ValueError("hist_count negativo")
             return state
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        except (
+            ValueError, TypeError, KeyError, AttributeError,
+            # int(inf) y float() de un entero de cientos de cifras no dan ValueError,
+            # y un JSON muy anidado tampoco: sin ellos el estado seguía sin reiniciarse.
+            OverflowError, RecursionError,
+        ) as exc:
             raise EstadoIlegible(type(exc).__name__) from exc
 
 
@@ -115,7 +121,7 @@ def _finito(valor) -> float:
 def _features(guardadas) -> dict:
     """Features de una transacción ya vista, con los tipos que usa la reentrega."""
     return asdict(OnlineFeatures(
-        n_tx_1h=int(guardadas["n_tx_1h"]),
+        n_tx_1h=int(_finito(guardadas["n_tx_1h"])),
         sum_amount_1h=_finito(guardadas["sum_amount_1h"]),
         seconds_since_last=_finito(guardadas["seconds_since_last"]),
         avg_amount_hist=_finito(guardadas["avg_amount_hist"]),

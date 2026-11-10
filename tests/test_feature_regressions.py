@@ -58,8 +58,22 @@ def _redis_store_con(guardado):
                     "seen": {"2": {"n_tx_1h": 1}}}),  # features incompletas
         json.dumps({"recent": [[1, 1e400]], "hist_count": 1, "hist_sum": 10,
                     "home_country": "ES"}),  # inf
+        # Los que daban OverflowError en vez de ValueError, y uno que no es ni eso:
+        json.dumps({"recent": [], "hist_count": 1e400, "hist_sum": 10,
+                    "home_country": "ES"}),  # int(inf)
+        json.dumps({"recent": [[1, 10**400]], "hist_count": 1, "hist_sum": 10,
+                    "home_country": "ES"}),  # un entero que no cabe en un float
+        json.dumps({"recent": [], "hist_count": 10**400, "hist_sum": 10,
+                    "home_country": "ES"}),  # fallaba después, al dividir entre él
+        json.dumps({"recent": [], "hist_count": 1, "hist_sum": 10, "home_country": "ES",
+                    "seen": {"9": {"n_tx_1h": 10**400, "sum_amount_1h": 1,
+                                   "seconds_since_last": 1, "avg_amount_hist": 1,
+                                   "is_foreign": False}}}),  # fallaba al puntuar la reentrega
+        "[" * 100_000 + "]" * 100_000,  # RecursionError de json
     ],
-    ids=["json-roto", "sin-campos", "tipos", "seen-incompleto", "no-finito"],
+    ids=["json-roto", "sin-campos", "tipos", "seen-incompleto", "no-finito",
+         "contador-no-finito", "entero-enorme", "contador-enorme", "seen-enorme",
+         "json-anidado"],
 )
 def test_un_estado_ilegible_en_redis_se_reinicia_en_vez_de_fallar_siempre(guardado, caplog):
     """Antes cada transacción de la tarjeta fallaba como permanente (y se descartaba)
