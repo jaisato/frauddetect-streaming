@@ -59,6 +59,8 @@ jobs:
     needs: build-push
     environment: production
     concurrency: deploy-production
+    # Solo usa secretos y ssh: sin permisos del GITHUB_TOKEN (heredaba los del repo).
+    permissions: {}
     steps:
       - name: Levantar tunel WireGuard hacia la red privada de netcup
         env:

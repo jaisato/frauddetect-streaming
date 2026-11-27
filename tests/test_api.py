@@ -257,6 +257,19 @@ def test_api_key_obligatoria_si_esta_configurada(model_dir, tmp_path):
         assert c.get("/alerts", headers=headers).status_code == 401
 
 
+def test_api_key_con_caracteres_no_ascii_autentica(model_dir, tmp_path):
+    """La clave correcta daba 401: Starlette decodifica la cabecera como latin-1 y se
+    comparaba el mojibake recodificado en UTF-8 con la clave en UTF-8."""
+    clave = "clave-ñ-2026"
+    with _client_con(model_dir, tmp_path, environment="test", api_key=clave) as c:
+        # curl, httpx y los navegadores la envian en UTF-8
+        assert c.get("/stats", headers={"X-API-Key": clave.encode("utf-8")}).status_code == 200
+        # y algun cliente en latin-1
+        assert c.get("/stats", headers={"X-API-Key": clave.encode("latin-1")}).status_code == 200
+        assert c.get("/stats", headers={"X-API-Key": "clave-n-2026"}).status_code == 401
+        assert c.get("/stats", headers={"X-API-Key": "clave-ñ-2027".encode()}).status_code == 401
+
+
 def test_produccion_sin_api_key_no_expone_datos(model_dir, tmp_path):
     with _client_con(model_dir, tmp_path, environment="production") as c:
         assert c.get("/health").status_code == 200

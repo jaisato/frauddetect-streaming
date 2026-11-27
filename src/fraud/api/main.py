@@ -34,6 +34,25 @@ def _finite(value):
     return value
 
 
+def _key_matches(received: str, expected: str) -> bool:
+    """La API key recibida es la esperada, en bytes y en tiempo constante.
+
+    Starlette decodifica las cabeceras como latin-1: una clave con caracteres no
+    ASCII que el cliente envia en UTF-8 (curl, httpx, navegadores) llega como
+    mojibake y solo recupera sus bytes originales al codificarla otra vez en
+    latin-1. Se compara con la esperada en UTF-8 y, si cabe en latin-1, tambien en
+    latin-1 (clientes que la envien asi), sin cortocircuito entre las dos.
+    """
+    raw = received.encode("latin-1", errors="replace")
+    candidates = [expected.encode("utf-8")]
+    try:
+        candidates.append(expected.encode("latin-1"))
+    except UnicodeEncodeError:
+        pass
+    matches = [hmac.compare_digest(raw, candidate) for candidate in candidates]
+    return any(matches)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level)
@@ -73,10 +92,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if settings.environment.lower() in {"prod", "production"}:
                 raise HTTPException(503, "FRAUD_API_KEY no configurada en produccion")
             return
-        # En bytes: compare_digest rechaza (TypeError -> 500) str con caracteres no ASCII
-        if not x_api_key or not hmac.compare_digest(
-            x_api_key.encode("utf-8"), expected.encode("utf-8")
-        ):
+        # En bytes: compare_digest rechaza (TypeError -> 500) str con caracteres no
+        # ASCII. Y en los bytes que envio el cliente: ver _key_matches.
+        if not x_api_key or not _key_matches(x_api_key, expected):
             raise HTTPException(401, "API key invalida o ausente")
 
     protected = [Depends(require_api_key)]

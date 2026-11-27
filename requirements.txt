@@ -1,4 +1,8 @@
-fastapi>=0.115,<1.0
+# fastapi 0.133 es la primera sin tope starlette<1.0, y starlette va explicita con el
+# primer parche de sus avisos de 2026 (PYSEC-2026-248/249/2280/2281, DoS al parsear
+# peticiones): con fastapi>=0.115 un entorno podia quedarse en una starlette 0.4x.
+fastapi>=0.133,<1.0
+starlette>=1.3.1
 uvicorn[standard]>=0.30,<1.0
 pydantic>=2.8,<3.0
 pydantic-settings>=2.4,<3.0
