@@ -95,3 +95,43 @@ def test_un_estado_de_antes_del_campo_seen_sigue_valiendo():
     result = store.update_and_get(tx(2))
     assert result.n_tx_1h == 1 and result.seconds_since_last == 1
     assert json.loads(pipe.set.call_args.args[1])["hist_count"] == 2
+
+
+def test_una_transaccion_que_llega_tarde_no_cuenta_las_posteriores():
+    """Una compra offline que el terminal sube despues de otras mas nuevas.
+
+    Antes veia la posterior como «anterior» (0 s desde ella: velocidad_extrema) y dentro
+    de su ultima hora (n_tx_1h inflado): alerta falsa solo por llegar desordenada.
+    """
+    store = InMemoryFeatureStore()
+    store.update_and_get(tx(1_000))
+    store.update_and_get(tx(3_000))
+    tarde = store.update_and_get(tx(2_000))
+    assert tarde.n_tx_1h == 1  # solo la de t=1000
+    assert tarde.seconds_since_last == 1_000
+    sin_previas = InMemoryFeatureStore()
+    sin_previas.update_and_get(tx(4_000))
+    primera = sin_previas.update_and_get(tx(100))
+    assert primera.n_tx_1h == 0
+    assert primera.seconds_since_last == 86_400.0  # no tiene ninguna anterior
+
+
+def test_tras_una_transaccion_tardia_el_estado_conserva_las_posteriores_en_orden():
+    store = InMemoryFeatureStore()
+    for ts in (1_000, 3_000, 2_000):
+        store.update_and_get(tx(ts))
+    siguiente = store.update_and_get(tx(3_500))
+    assert siguiente.n_tx_1h == 3
+    assert siguiente.seconds_since_last == 500
+    assert [ts for ts, _ in store._states["card"].recent] == [1_000, 2_000, 3_000, 3_500]
+
+
+def test_redis_tambien_ignora_las_posteriores_de_una_transaccion_tardia():
+    store, pipe = _redis_store_con(json.dumps(
+        {"recent": [[1_000, 10], [3_000, 10]], "hist_count": 2, "hist_sum": 20,
+         "home_country": "ES"}
+    ))
+    result = store.update_and_get(tx(2_000))
+    assert result.n_tx_1h == 1 and result.seconds_since_last == 1_000
+    guardado = json.loads(pipe.set.call_args.args[1])["recent"]
+    assert guardado == [[1_000.0, 10.0], [2_000.0, 10.0], [3_000.0, 10.0]]

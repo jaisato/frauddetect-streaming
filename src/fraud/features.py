@@ -137,8 +137,14 @@ def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
         # 0 s desde la anterior) y podria generar una alerta falsa.
         return OnlineFeatures(**replay)
     window_start = tx.timestamp - WINDOW_SECONDS
-    recent_in_window = [(ts, amt) for ts, amt in state.recent if ts >= window_start]
-    last_ts = max((ts for ts, _ in state.recent), default=None)
+    # Solo cuenta lo ANTERIOR a esta transaccion. Una que llega tarde (una compra
+    # offline que el terminal sube despues, una reentrega tras otras mas nuevas, /score
+    # con su propio timestamp) veia como «ultima hora» las posteriores a ella y como
+    # «anterior» la mas reciente de todas: n_tx_1h inflado y 0 s desde la anterior
+    # (velocidad_extrema), una alerta falsa por llegar desordenada.
+    anteriores = [(ts, amt) for ts, amt in state.recent if ts <= tx.timestamp]
+    recent_in_window = [(ts, amt) for ts, amt in anteriores if ts >= window_start]
+    last_ts = max((ts for ts, _ in anteriores), default=None)
     seconds_since_last = (
         min(max(tx.timestamp - last_ts, 0.0), NEW_CARD_GAP) if last_ts is not None else NEW_CARD_GAP
     )
@@ -151,8 +157,10 @@ def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
         avg_amount_hist=round(avg_hist, 2),
         is_foreign=tx.country != home,
     )
-    # actualizar estado
-    state.recent = (recent_in_window + [(tx.timestamp, tx.amount)])[-MAX_RECENT:]
+    # actualizar estado: lo que sigue en la ventana, anterior o posterior a esta
+    # transaccion (las posteriores cuentan para las que vengan despues), en orden temporal
+    conservadas = [(ts, amt) for ts, amt in state.recent if ts >= window_start]
+    state.recent = sorted(conservadas + [(tx.timestamp, tx.amount)])[-MAX_RECENT:]
     state.hist_count += 1
     state.hist_sum += tx.amount
     if state.home_country is None:
