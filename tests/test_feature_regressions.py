@@ -135,3 +135,23 @@ def test_redis_tambien_ignora_las_posteriores_de_una_transaccion_tardia():
     assert result.n_tx_1h == 1 and result.seconds_since_last == 1_000
     guardado = json.loads(pipe.set.call_args.args[1])["recent"]
     assert guardado == [[1_000.0, 10.0], [2_000.0, 10.0], [3_000.0, 10.0]]
+
+
+def test_una_tardia_ve_sus_anteriores_aunque_una_en_vivo_haya_llegado_antes():
+    """Una rafaga offline de hace dos horas, subida entre compras en vivo.
+
+    Cada compra en vivo podaba el estado a SU ultima hora y borraba la rafaga: la
+    siguiente tardia se veia como tarjeta nueva (0 en la hora, 86400 s) y la rafaga no
+    contaba. El estado guarda las ultimas MAX_RECENT, no solo la hora de la ultima.
+    """
+    store = InMemoryFeatureStore()
+    ahora = 100_000
+    store.update_and_get(tx(ahora - 60))
+    for i in range(6):
+        tardia = store.update_and_get(tx(ahora - 7_200 + i * 5))
+        store.update_and_get(tx(ahora + i))  # en vivo, intercalada
+    assert tardia.n_tx_1h == 5  # las cinco anteriores de su rafaga
+    assert tardia.seconds_since_last == 5
+    en_vivo = store.update_and_get(tx(ahora + 10))
+    assert en_vivo.n_tx_1h == 7  # la de hace un minuto y las seis en vivo, no la rafaga
+    assert en_vivo.seconds_since_last == 5

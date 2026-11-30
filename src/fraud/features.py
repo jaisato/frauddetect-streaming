@@ -157,10 +157,11 @@ def _compute(state: _CardState, tx: Transaction) -> OnlineFeatures:
         avg_amount_hist=round(avg_hist, 2),
         is_foreign=tx.country != home,
     )
-    # actualizar estado: lo que sigue en la ventana, anterior o posterior a esta
-    # transaccion (las posteriores cuentan para las que vengan despues), en orden temporal
-    conservadas = [(ts, amt) for ts, amt in state.recent if ts >= window_start]
-    state.recent = sorted(conservadas + [(tx.timestamp, tx.amount)])[-MAX_RECENT:]
+    # actualizar estado: las MAX_RECENT mas recientes en orden temporal, anteriores o
+    # posteriores a esta. No se poda por la ventana de ESTA transaccion: una en vivo
+    # borraba lo de hace mas de una hora y la tardia que llegaba despues (una rafaga
+    # offline subida entre compras en vivo) se veia como tarjeta nueva, sin rafaga.
+    state.recent = sorted(state.recent + [(tx.timestamp, tx.amount)])[-MAX_RECENT:]
     state.hist_count += 1
     state.hist_sum += tx.amount
     if state.home_country is None:
