@@ -95,3 +95,63 @@ def test_un_estado_de_antes_del_campo_seen_sigue_valiendo():
     result = store.update_and_get(tx(2))
     assert result.n_tx_1h == 1 and result.seconds_since_last == 1
     assert json.loads(pipe.set.call_args.args[1])["hist_count"] == 2
+
+
+def test_una_transaccion_que_llega_tarde_no_cuenta_las_posteriores():
+    """Una compra offline que el terminal sube despues de otras mas nuevas.
+
+    Antes veia la posterior como «anterior» (0 s desde ella: velocidad_extrema) y dentro
+    de su ultima hora (n_tx_1h inflado): alerta falsa solo por llegar desordenada.
+    """
+    store = InMemoryFeatureStore()
+    store.update_and_get(tx(1_000))
+    store.update_and_get(tx(3_000))
+    tarde = store.update_and_get(tx(2_000))
+    assert tarde.n_tx_1h == 1  # solo la de t=1000
+    assert tarde.seconds_since_last == 1_000
+    sin_previas = InMemoryFeatureStore()
+    sin_previas.update_and_get(tx(4_000))
+    primera = sin_previas.update_and_get(tx(100))
+    assert primera.n_tx_1h == 0
+    assert primera.seconds_since_last == 86_400.0  # no tiene ninguna anterior
+
+
+def test_tras_una_transaccion_tardia_el_estado_conserva_las_posteriores_en_orden():
+    store = InMemoryFeatureStore()
+    for ts in (1_000, 3_000, 2_000):
+        store.update_and_get(tx(ts))
+    siguiente = store.update_and_get(tx(3_500))
+    assert siguiente.n_tx_1h == 3
+    assert siguiente.seconds_since_last == 500
+    assert [ts for ts, _ in store._states["card"].recent] == [1_000, 2_000, 3_000, 3_500]
+
+
+def test_redis_tambien_ignora_las_posteriores_de_una_transaccion_tardia():
+    store, pipe = _redis_store_con(json.dumps(
+        {"recent": [[1_000, 10], [3_000, 10]], "hist_count": 2, "hist_sum": 20,
+         "home_country": "ES"}
+    ))
+    result = store.update_and_get(tx(2_000))
+    assert result.n_tx_1h == 1 and result.seconds_since_last == 1_000
+    guardado = json.loads(pipe.set.call_args.args[1])["recent"]
+    assert guardado == [[1_000.0, 10.0], [2_000.0, 10.0], [3_000.0, 10.0]]
+
+
+def test_una_tardia_ve_sus_anteriores_aunque_una_en_vivo_haya_llegado_antes():
+    """Una rafaga offline de hace dos horas, subida entre compras en vivo.
+
+    Cada compra en vivo podaba el estado a SU ultima hora y borraba la rafaga: la
+    siguiente tardia se veia como tarjeta nueva (0 en la hora, 86400 s) y la rafaga no
+    contaba. El estado guarda las ultimas MAX_RECENT, no solo la hora de la ultima.
+    """
+    store = InMemoryFeatureStore()
+    ahora = 100_000
+    store.update_and_get(tx(ahora - 60))
+    for i in range(6):
+        tardia = store.update_and_get(tx(ahora - 7_200 + i * 5))
+        store.update_and_get(tx(ahora + i))  # en vivo, intercalada
+    assert tardia.n_tx_1h == 5  # las cinco anteriores de su rafaga
+    assert tardia.seconds_since_last == 5
+    en_vivo = store.update_and_get(tx(ahora + 10))
+    assert en_vivo.n_tx_1h == 7  # la de hace un minuto y las seis en vivo, no la rafaga
+    assert en_vivo.seconds_since_last == 5
