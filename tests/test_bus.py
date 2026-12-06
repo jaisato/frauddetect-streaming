@@ -134,6 +134,19 @@ def test_mensajes_envenenados_no_tumban_el_consumidor():
     assert consumer.closed
 
 
+def test_un_json_anidado_a_miles_de_niveles_no_tumba_el_consumidor():
+    """json.loads lo corta con RecursionError, que no es un ValueError: el generador
+    moria sin guardar el offset y Kafka reentregaba el mismo mensaje tras cada reinicio."""
+    anidado = _Msg(b"[" * 100_000 + b"]" * 100_000)
+    bueno = _msg(1)
+    consumer = _FakeConsumer([anidado, bueno])
+    stream = _bus_con(consumer).consume("transactions")
+    assert next(stream) == {"n": 1}
+    # El del mensaje anidado se guarda al descartarlo: no se vuelve a entregar.
+    assert consumer.stored == [anidado]
+    stream.close()
+
+
 def test_un_rebalanceo_al_guardar_el_offset_no_tumba_el_consumidor():
     primero, segundo, tercero = _msg(1), _msg(2), _msg(3)
     consumer = _FakeConsumer([primero, segundo, tercero], fallar_store_en=[primero])

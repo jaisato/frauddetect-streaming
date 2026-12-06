@@ -226,9 +226,13 @@ class KafkaBus:
                     continue
                 try:
                     # Un tombstone (valor None) o bytes no UTF-8 tumbaban el generador y
-                    # con el el detector entero (mensaje envenenado).
+                    # con el el detector entero (mensaje envenenado). Un JSON anidado a
+                    # miles de niveles ("[[[[...") lanza RecursionError, que no es un
+                    # ValueError: el detector moria sin guardar el offset, Kafka le
+                    # reentregaba el mismo mensaje tras el reinicio y la particion se
+                    # quedaba parada en un bucle de reinicios.
                     message = json.loads(msg.value())
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     logger.warning("Mensaje no-JSON descartado")
                 else:
                     # Al reanudarse el generador, el consumidor ya proceso el mensaje.

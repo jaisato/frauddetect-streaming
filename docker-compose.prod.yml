@@ -144,6 +144,10 @@ services:
     # 2.8.4 esta compilada con Go 1.22.3, sin los arreglos de net/http posteriores
     # (CVE-2024-24791, CVE-2025-22871...); la 2.11 lleva Go 1.27.
     image: caddy:2.11-alpine
+    environment:
+      # El Caddyfile emite el certificado interno para esta IP y la usa como SNI por
+      # defecto: los clientes llegan a https://<IP de la VPN>, sin nombre de host.
+      VPN_BIND_IP: ${VPN_BIND_IP:?definir con la IP de la interfaz WireGuard}
     ports:
       - "${VPN_BIND_IP:?definir con la IP de la interfaz WireGuard}:443:443"
       - "${VPN_BIND_IP:?definir con la IP de la interfaz WireGuard}:80:80"
