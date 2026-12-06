@@ -1,8 +1,15 @@
 {
     auto_https disable_redirects
+    # Los clientes entran por la IP de la VPN (https://10.8.0.1) y un ClientHello
+    # dirigido a una IP no lleva SNI: sin un nombre por defecto Caddy no sabe que
+    # certificado servir y corta el handshake.
+    default_sni {$VPN_BIND_IP}
 }
 
-:443 {
+# La direccion del sitio es la IP de la VPN, que es para la que `tls internal` emite el
+# certificado. Con solo ":443" Caddy no tenia ningun nombre para el que emitirlo: todas
+# las peticiones HTTPS morian en el handshake y ninguna llegaba a la API.
+https://{$VPN_BIND_IP} {
     tls internal
     encode gzip
     reverse_proxy api:8000
